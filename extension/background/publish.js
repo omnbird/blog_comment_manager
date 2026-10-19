@@ -173,6 +173,7 @@ export class PublishAssistant {
     const args = {
       commentText: (submitted && submitted.commentText) || '',
       submitSel: (submitted && submitted.submitSel) || '',
+      profileOnly: !!(submitted && submitted.profileOnly),
       hints: SUBMIT_HINTS,
     };
     const absorb = (results) => {

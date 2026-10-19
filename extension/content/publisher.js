@@ -166,6 +166,7 @@
         commentText: cfg.comment || '', // 提交后探测用：判断评论是否仍在输入框 / 是否已上屏
         resourceUrl: cfg.resourceUrl || null,
         mode: cfg.mode || 'semi',
+        profileOnly,
         submitFound: !!submitBtn,
       };
 
@@ -302,7 +303,8 @@
         : findSubmitIn(scope || document, lastFill.submitSel);
       if (!btn) return { ok: false, error: '未找到提交按钮' };
       // 提交后探测要用到，先取出来（cleanup 会清空 lastFill）
-      const out = { commentText: lastFill.commentText || '', submitSel: lastFill.submitSel || '' };
+      const out = { commentText: lastFill.commentText || '', submitSel: lastFill.submitSel || '',
+        profileOnly: !!lastFill.profileOnly };
       btn.scrollIntoView({ block: 'center' });
       cleanup();
       btn.click();
@@ -324,7 +326,8 @@
       const flat = (s) => String(s || '').replace(/\s+/g, ' ').trim();
       const needle = flat(c.commentText).slice(0, 60);
       const bodyText = flat(document.body ? document.body.innerText : '');
-      const commentAppeared = needle.length >= 20 && bodyText.includes(needle);
+      // 资料页没有评论正文，不能拿「生成的评论文本出现在页面」当成功信号
+      const commentAppeared = !c.profileOnly && needle.length >= 20 && bodyText.includes(needle);
 
       // 提示文案的候选范围：表单容器 + 可见的消息类元素
       const scope = [];
@@ -350,7 +353,8 @@
       }
 
       const ta = q('#comment') || q('textarea[name="comment"]') || qa('textarea')[0];
-      const textareaHasComment = !!(ta && c.commentText && ta.value && ta.value.trim() === String(c.commentText).trim());
+      const textareaHasComment = !c.profileOnly
+        && !!(ta && c.commentText && ta.value && ta.value.trim() === String(c.commentText).trim());
       const formPresent = !!submitEl;
       return { ok: true, url: location.href, commentAppeared, hint, hintText, textareaHasComment, formPresent };
     } catch (e) {

@@ -53,5 +53,13 @@ test('SUBMIT_HINTS：成功/审核/失败三类俱全，均小写，含中英文
     for (const p of SUBMIT_HINTS[cat]) assert.equal(p, p.toLowerCase(), `提示词必须小写：${p}`);
   }
   assert.ok(SUBMIT_HINTS.pending.some((p) => /[\u4e00-\u9fa5]/.test(p)), '审核类应有中文提示');
+  // 资料页没有「评论成功」文案，必须有自己的结果提示，否则永远只能判 unknown
+  assert.ok(SUBMIT_HINTS.ok.includes('profile updated'));
+  assert.ok(SUBMIT_HINTS.pending.includes('profile is awaiting'));
+  assert.ok(SUBMIT_HINTS.failed.includes('profile could not be'));
+  // 匹配实现是 lower.includes，不能把正则元字符当成通配符写进提示词
+  for (const cat of ['pending', 'ok', 'failed']) {
+    assert.ok(SUBMIT_HINTS[cat].every((p) => !p.includes('.*')), `SUBMIT_HINTS.${cat} 不能写正则通配符`);
+  }
   assert.ok(LIMITS.submitProbeDelayMs > 0 && LIMITS.submitProbeDelayMs <= 10000, '提交探测等待应为合理值');
 });

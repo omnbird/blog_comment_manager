@@ -112,10 +112,16 @@ export const LOGIN_HINTS = ['log in to leave a comment', 'must be logged in', '�
  */
 export const SUBMIT_HINTS = {
   pending: ['awaiting moderation', 'awaiting approval', 'awaiting review', 'will be reviewed',
-    'queued for moderation', '等待审核', '待审核', '审核后', '需要审核', '需等待审核'],
+    'queued for moderation', 'profile is awaiting', 'profile awaiting', 'profile update is awaiting',
+    'profile change is awaiting', '等待审核', '待审核', '审核后', '需要审核', '需等待审核',
+    '个人资料待审核', '资料待审核', '资料需要审核'],
   ok: ['comment posted', 'comment submitted', 'your comment has been', 'thanks for your comment',
-    'thank you for your comment', '评论已提交', '评论提交成功', '提交成功', '发表成功'],
+    'thank you for your comment', 'profile updated', 'profile saved', 'profile has been updated',
+    'settings saved', 'changes saved', 'successfully updated', '评论已提交', '评论提交成功',
+    '提交成功', '发表成功', '资料已更新', '资料保存成功', '个人资料已保存', '更新成功', '保存成功'],
   failed: ['akismet', 'marked as spam', 'looks like spam', 'duplicate comment', 'too quickly',
-    'rate limit', 'comment could not be', '评论提交失败', '提交失败', '请填写', '必须填写',
-    'you must be logged in'],
+    'rate limit', 'comment could not be', 'profile could not be', 'could not update profile',
+    'profile update failed', 'failed to update your profile',
+    'could not save', 'update failed', '评论提交失败', '提交失败', '请填写', '必须填写',
+    'you must be logged in', '资料更新失败', '保存失败'],
 };
