@@ -148,3 +148,119 @@ export function samePageUrl(a, b) {
   const x = norm(a);
   return !!x && x === norm(b);
 }
+
+// ---------------- 资源清单导入（CSV / TSV / XLSX 解析后的二维数组 → analysis 记录） ----------------
+
+/** 表头别名：不同工具导出的列名不统一，按小写去空格匹配（未知列忽略，缺失字段用默认值） */
+const IMPORT_ALIASES = {
+  url: ['url', '链接', '资源url', 'resourceurl', 'resource url'],
+  type: ['type', '类型'],
+  targetDomain: ['discoveredfrom', 'discovered from', 'targetdomain', 'target domain', '来源', '来源域名', '同行域名'],
+  status: ['status', '状态'],
+  hasCaptcha: ['hascaptcha', 'has captcha', 'captcha', '验证码'],
+  linkStrategy: ['linkstrategy', 'link strategy', '留链方式'],
+  linkFormat: ['linkformat', 'link format', '链接格式'],
+  hasUrlField: ['hasurlfield', 'has url field', 'has url', '有网址字段'],
+};
+const IMPORT_STATUSES = ['ready', 'captcha'];
+const normHead = (s) => String(s ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+/** 解析 CSV / TSV：支持引号包裹、字段内换行与 "" 转义；未指定分隔符时按首个非空行自动判定 */
+export function parseDelimited(text, delimiter) {
+  const src = String(text ?? '').replace(/^\uFEFF/, '');
+  if (!delimiter) {
+    const nl = src.indexOf('\n');
+    const head = nl === -1 ? src : src.slice(0, nl);
+    delimiter = head.split('\t').length > head.split(',').length ? '\t' : ',';
+  }
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuote = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (inQuote) {
+      if (c === '"') {
+        if (src[i + 1] === '"') { field += '"'; i++; } else inQuote = false;
+      } else field += c;
+    } else if (c === '"') inQuote = true;
+    else if (c === delimiter) { row.push(field); field = ''; }
+    else if (c === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
+    else if (c !== '\r') field += c;
+  }
+  if (field !== '' || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((v) => v !== ''));
+}
+
+/** 取单元格的布尔语义（是/有/yes/true/1 → true） */
+function truthy(v) {
+  return /^(y|yes|true|1|是|有)$/i.test(String(v ?? '').trim());
+}
+
+/** “来源”列可能是 ahrefs:example.com / https://example.com/x 这类形式，统一取成域名 */
+function sourceToDomain(v) {
+  let s = String(v ?? '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) {
+    try { return new URL(s).hostname.toLowerCase(); } catch { /* 继续按下面处理 */ }
+  }
+  if (s.includes(':')) s = s.slice(s.lastIndexOf(':') + 1); // 去掉 ahrefs: 这类数据源前缀
+  return s.replace(/^\/\//, '').split(/[/?#]/)[0].toLowerCase().replace(/^www\./, '');
+}
+
+/**
+ * 二维数组（首行表头）→ analysis 记录数组。纯函数，导入逻辑与解析分离开，便于单测。
+ * 字段映射：url/type/targetDomain(来源)/status/hasCaptcha/linkStrategy/linkFormat/hasUrlField；
+ * url 必须可解析为 http(s)，否则计入 skipped；文件内按 [targetDomain, url] 去重（首次出现为准）。
+ * 返回 { resources, total, skipped, duplicates }。
+ */
+export function mapResourceRows(matrix) {
+  const rows = Array.isArray(matrix) ? matrix : [];
+  // 表头行：前 10 行里第一个含 url 列的行；找不到则把第 1 行当表头
+  let headerIdx = -1;
+  for (let i = 0; i < Math.min(rows.length, 10); i++) {
+    const heads = (rows[i] || []).map(normHead);
+    if (heads.some((h) => IMPORT_ALIASES.url.includes(h))) { headerIdx = i; break; }
+  }
+  if (headerIdx === -1) headerIdx = 0;
+  const cols = {};
+  (rows[headerIdx] || []).forEach((h, i) => {
+    const n = normHead(h);
+    for (const [key, aliases] of Object.entries(IMPORT_ALIASES)) {
+      if (cols[key] == null && aliases.includes(n)) cols[key] = i;
+    }
+  });
+  const cell = (r, key) => (cols[key] == null ? '' : String(r[cols[key]] ?? '').trim());
+
+  const out = [];
+  const seen = new Set();
+  let skipped = 0;
+  let duplicates = 0;
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const r = rows[i] || [];
+    const rawUrl = cell(r, 'url');
+    if (!rawUrl) { skipped++; continue; }
+    let u;
+    try { u = new URL(rawUrl); } catch { skipped++; continue; }
+    if (!/^https?:$/.test(u.protocol)) { skipped++; continue; }
+    const url = u.origin + u.pathname + u.search; // 与收集阶段同口径（去 hash）
+    const targetDomain = sourceToDomain(cell(r, 'targetDomain'));
+    const key = `${targetDomain}\u0000${url}`;
+    if (seen.has(key)) { duplicates++; continue; }
+    seen.add(key);
+    const statusCell = cell(r, 'status').toLowerCase();
+    const status = IMPORT_STATUSES.includes(statusCell)
+      ? statusCell
+      : (truthy(cell(r, 'hasCaptcha')) ? 'captcha' : 'ready');
+    const typeCell = cell(r, 'type').toLowerCase();
+    const type = typeCell === 'profile' || typeCell.includes('个人') || typeCell.includes('profile')
+      ? 'profile' : 'blog_comment';
+    const row = { url, targetDomain, status, type, reason: '导入资源清单' };
+    for (const k of ['linkStrategy', 'linkFormat', 'hasUrlField']) {
+      const v = cell(r, k);
+      if (v) row[k] = v;
+    }
+    out.push(row);
+  }
+  return { resources: out, total: Math.max(0, rows.length - headerIdx - 1), skipped, duplicates };
+}

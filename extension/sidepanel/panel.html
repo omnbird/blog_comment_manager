@@ -185,7 +185,11 @@
       </div>
       <div id="res-list" class="res-list"></div>
       <div class="empty" id="res-empty" data-i18n="noResources">暂无资源</div>
-      <button id="btn-export-csv" class="btn btn-outline btn-block" data-i18n="exportCSV">导出 CSV</button>
+      <div class="input-row" style="margin-top:8px">
+        <button id="btn-import-resources" class="btn btn-outline" data-i18n="importResources" data-i18n-title="importResourcesHint">导入资源清单 (CSV/XLSX)</button>
+        <button id="btn-export-csv" class="btn btn-outline" data-i18n="exportCSV">导出 CSV</button>
+      </div>
+      <input type="file" id="import-file" accept=".csv,.tsv,.txt,.xlsx" hidden />
     </section>
   </main>
 

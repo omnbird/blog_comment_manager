@@ -261,13 +261,52 @@ async function handleMessage(msg, sender) {
           url: r.url,
           domain: domainOf(r.url),
           targetDomain: r.targetDomain,
-          type: 'blog_comment',
+          type: r.type === 'profile' ? 'profile' : 'blog_comment', // 分析阶段目前只产生 blog_comment；导入清单可能带 profile
           status: r.status,
           enabled: r.enabled !== false, // 旧数据无该字段，默认启用
           published: publishedUrls.has(r.url), // 对当前任务目标地址发布过才算已发布
           checkedAt: r.checkedAt,
         }));
       return { ok: true, resources };
+    }
+
+    // 资源清单导入（面板解析 CSV/XLSX 后把行数据交给后台）：按 [targetDomain, url] upsert 进 analysis 表；
+    // 已存在的记录保留原有 enabled 启停标记，不覆盖发布历史
+    case 'importResources': {
+      const rows = Array.isArray(msg.rows) ? msg.rows : [];
+      if (!rows.length) return { ok: false, error: '清单里没有可导入的资源' };
+      const existing = await idbGetAll('analysis').catch(() => []);
+      const oldByKey = new Map(existing.map((r) => [`${r.targetDomain}\u0000${r.url}`, r]));
+      const now = Date.now();
+      const toWrite = rows.map((r) => {
+        const old = oldByKey.get(`${r.targetDomain || ''}\u0000${r.url}`);
+        const row = {
+          ...(old || {}),
+          targetDomain: r.targetDomain || '',
+          url: r.url,
+          status: r.status === 'captcha' ? 'captcha' : 'ready',
+          type: r.type === 'profile' ? 'profile' : 'blog_comment',
+          reason: r.reason || '导入资源清单',
+          checkedAt: (old && old.checkedAt) || now,
+          enabled: old ? old.enabled !== false : true,
+        };
+        for (const k of ['linkStrategy', 'linkFormat', 'hasUrlField']) {
+          if (r[k]) row[k] = r[k];
+        }
+        return row;
+      });
+      try {
+        await idbPutAll('analysis', toWrite);
+      } catch (e) {
+        addLog('system', `导入资源清单写入失败：${e.message}`, 'error');
+        await save('logs');
+        return { ok: false, error: `写入失败：${e.message}` };
+      }
+      const noTarget = toWrite.filter((r) => !r.targetDomain).length;
+      addLog('system', `导入资源清单：${toWrite.length} 条（个人主页 ${toWrite.filter((r) => r.type === 'profile').length} / 有验证码 ${toWrite.filter((r) => r.status === 'captcha').length}${noTarget ? ` / 缺同行域名 ${noTarget}` : ''}）`, 'success');
+      await save('logs');
+      broadcast();
+      return { ok: true, imported: toWrite.length, snapshot: await snapshot() };
     }
 
     // 资源启用/停用：只改 analysis 记录的 enabled 标记，数据保留（删了下次分析会重跑一遍）

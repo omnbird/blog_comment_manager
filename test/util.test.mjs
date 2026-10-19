@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   truncate, hostMatches, samePageUrl, extractUrlsDeep, extractCommenterSites,
-  toCSV, fmtTime, fmtDate,
+  toCSV, fmtTime, fmtDate, parseDelimited, mapResourceRows,
 } from '../extension/lib/util.js';
 
 test('truncate 截断并加省略号', () => {
@@ -83,4 +83,63 @@ test('backlinksCsv：表头/BOM/字段转义', async () => {
   assert.ok(lines[1].includes('"博客"'), 'platform 文本应保留');
   assert.ok(lines[1].includes('"2025-01-02"') && lines[1].includes('"click here"'), '日期与锚文本应保留');
   assert.equal(backlinksCsv([]).split('\r\n').length, 1, '空数据只有表头');
+});
+
+// ---------------- 资源清单导入（P1-4）：解析与列映射 ----------------
+
+test('parseDelimited：逗号 CSV、引号内逗号/换行、"" 转义、BOM', () => {
+  const csv = '\uFEFFurl,title\r\nhttps://a.com/x,"他说""你好""，然后换行\n第二行"\r\nhttps://b.com/,\'s;';
+  const rows = parseDelimited(csv);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows[0], ['url', 'title']);
+  assert.equal(rows[1][0], 'https://a.com/x');
+  assert.ok(rows[1][1].includes('"你好"'), '引号应解码为单个');
+  assert.ok(rows[1][1].includes('\n'), '引号内换行不应拆行');
+  assert.equal(rows[2][1], "'s;");
+});
+
+test('parseDelimited：TSV 自动识别分隔符', () => {
+  const rows = parseDelimited('url\ttype\nhttps://a.com/x\tprofile');
+  assert.deepEqual(rows, [['url', 'type'], ['https://a.com/x', 'profile']]);
+});
+
+test('mapResourceRows：列名映射、ahrefs 前缀剥离、验证码类型、hash 去除', () => {
+  const matrix = [
+    ['Type', 'URL', 'Discovered From', 'Has Captcha', 'Link Format'],
+    ['profile', 'https://www.a.com/p?x=1#frag', 'ahrefs:sprunki-game.io', 'No', 'html'],
+    ['blog_comment', 'https://b.com/post', 'ahrefs:https://www.other.com/x', 'Yes', 'unknown'],
+  ];
+  const r = mapResourceRows(matrix);
+  assert.equal(r.resources.length, 2);
+  assert.equal(r.skipped, 0);
+  assert.deepEqual(r.resources[0], {
+    url: 'https://www.a.com/p?x=1', targetDomain: 'sprunki-game.io', status: 'ready',
+    type: 'profile', reason: '导入资源清单', linkFormat: 'html',
+  });
+  assert.equal(r.resources[1].targetDomain, 'other.com');
+  assert.equal(r.resources[1].status, 'captcha');
+  assert.equal(r.resources[1].type, 'blog_comment');
+});
+
+test('mapResourceRows：非 http(s)/无法解析的 URL 计入 skipped，文件内重复计入 duplicates', () => {
+  const matrix = [
+    ['url', 'discovered from'],
+    ['ftp://a.com/x', 's.com'],
+    ['not a url', 's.com'],
+    ['https://a.com/x', 's.com'],
+    ['https://a.com/x', 's.com'], // 同行域名+URL 重复
+  ];
+  const r = mapResourceRows(matrix);
+  assert.equal(r.resources.length, 1);
+  assert.equal(r.skipped, 2);
+  assert.equal(r.duplicates, 1);
+});
+
+test('mapResourceRows：无表头 / 空输入不报错', () => {
+  assert.deepEqual(mapResourceRows([]).resources, []);
+  assert.deepEqual(mapResourceRows(null).resources, []);
+  // 没有可识别表头时按第 1 行当表头，只认 url 列
+  const r = mapResourceRows([['URL'], ['https://a.com/x']]);
+  assert.equal(r.resources.length, 1);
+  assert.equal(r.resources[0].targetDomain, '');
 });

@@ -8,7 +8,7 @@
  * 它是只读视觉辅助，由面板直接注入当前标签页主框架执行（不经后台，避免 SW 回收丢响应卡死按钮）。
  */
 import { setLanguage, t, applyI18n } from '../lib/i18n.js';
-import { toCSV, fmtTime, samePageUrl } from '../lib/util.js';
+import { toCSV, parseDelimited, mapResourceRows, fmtTime, samePageUrl } from '../lib/util.js';
 import { idbGetAll } from '../lib/idb.js';
 import { LIMITS } from '../lib/config.js';
 
@@ -814,6 +814,32 @@ function bindEvents() {
     a.download = `resources_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  });
+
+  // 导入资源清单（CSV / TSV / XLSX）：解析后交给后台按 [targetDomain, url] upsert 进 analysis 表
+  $('#btn-import-resources').addEventListener('click', () => $('#import-file').click());
+  $('#import-file').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = ''; // 清空以便重复选同一个文件
+    if (!file) return;
+    try {
+      let matrix;
+      if (/\.xlsx$/i.test(file.name)) {
+        const { readXlsxRows } = await import('../lib/xlsx.js');
+        matrix = await readXlsxRows(await file.arrayBuffer());
+      } else {
+        matrix = parseDelimited(await file.text());
+      }
+      const { resources, skipped, duplicates } = mapResourceRows(matrix);
+      if (!resources.length) return toast(t('importEmpty'), 'error');
+      const res = await send({ type: 'importResources', rows: resources });
+      if (res && res.ok === false) return toast(res.error, 'error');
+      libraryRows = null;
+      await loadLibrary();
+      toast(t('importDone', { n: res.imported, skipped: skipped + duplicates }), 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   });
 
   // 页脚
