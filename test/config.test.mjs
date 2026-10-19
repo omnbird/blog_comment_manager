@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_MODEL, DEFAULT_SETTINGS, PROVIDERS, LIMITS,
-  ANALYZE_SELECTORS, PUBLISH_SELECTORS, LOGIN_HINTS,
+  ANALYZE_SELECTORS, PUBLISH_SELECTORS, LOGIN_HINTS, SUBMIT_HINTS,
 } from '../extension/lib/config.js';
 
 test('默认四模型角色都指向 DEFAULT_MODEL', () => {
@@ -45,4 +45,13 @@ test('分析/发布选择器兜底均为非空数组（WordPress 通用值）', 
 test('登录提示关键词与基础限制存在', () => {
   assert.ok(LOGIN_HINTS.length >= 2);
   assert.ok(LIMITS.maxQueue > 0 && LIMITS.logCap > 0 && LIMITS.navTimeoutMs > 0);
+});
+
+test('SUBMIT_HINTS：成功/审核/失败三类俱全，均小写，含中英文', () => {
+  for (const cat of ['pending', 'ok', 'failed']) {
+    assert.ok(Array.isArray(SUBMIT_HINTS[cat]) && SUBMIT_HINTS[cat].length >= 2, `SUBMIT_HINTS.${cat} 不应为空`);
+    for (const p of SUBMIT_HINTS[cat]) assert.equal(p, p.toLowerCase(), `提示词必须小写：${p}`);
+  }
+  assert.ok(SUBMIT_HINTS.pending.some((p) => /[\u4e00-\u9fa5]/.test(p)), '审核类应有中文提示');
+  assert.ok(LIMITS.submitProbeDelayMs > 0 && LIMITS.submitProbeDelayMs <= 10000, '提交探测等待应为合理值');
 });

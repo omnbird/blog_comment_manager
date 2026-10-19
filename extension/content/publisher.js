@@ -1,7 +1,7 @@
 /**
  * 发布器（无 UI 页面操作脚本）：识别评论表单 → 填入 AI 评论与身份信息 → 提交。
  * 由 background 注入，通过 window.__BCM_PUB__ 调用：
- *   detect / fill / submit / cleanup / markForm / locateLink。
+ *   detect / fill / submit / probeSubmit / cleanup / markForm / locateLink。
  * 半自动模式的人工交互（步骤按钮、字段展示与复制、Submit/Skip）已全部迁移到
  * side panel 的「助手」标签页，本脚本不再向页面注入任何浮层 DOM。
  * 「AI 识别评论表单」完成后由后台调用 markForm：滚动到识别出的评论框并加蓝色高亮，
@@ -150,6 +150,7 @@
 
       lastFill = {
         submitSel: form.submit || '',
+        commentText: cfg.comment || '', // 提交后探测用：判断评论是否仍在输入框 / 是否已上屏
         resourceUrl: cfg.resourceUrl || null,
         mode: cfg.mode || 'semi',
         submitFound: !!submitBtn,
@@ -280,14 +281,62 @@
       const scope = lastFill.formSelector ? q(lastFill.formSelector) : null;
       btn = findSubmitIn(scope || document, lastFill.submitSel);
       if (!btn) return { ok: false, error: '未找到提交按钮' };
+      // 提交后探测要用到，先取出来（cleanup 会清空 lastFill）
+      const out = { commentText: lastFill.commentText || '', submitSel: lastFill.submitSel || '' };
       btn.scrollIntoView({ block: 'center' });
       cleanup();
       btn.click();
-      return { ok: true };
+      return { ok: true, ...out };
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
     }
   }
 
-  window.__BCM_PUB__ = { detect, fill, submit, cleanup, markForm, locateLink };
+  // ---------- probeSubmit：提交后探测结果（成功 / 待审核 / 失败 / 未知）----------
+
+  /**
+   * 提交后由 background 延迟重注入调用，读当前页面判断提交结果。
+   * 只在「消息类元素 / 表单容器」里找提示文案（不扫正文，避免文章里的词误判）。
+   */
+  function probeSubmit(cfg) {
+    try {
+      const c = cfg || {};
+      const flat = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+      const needle = flat(c.commentText).slice(0, 60);
+      const bodyText = flat(document.body ? document.body.innerText : '');
+      const commentAppeared = needle.length >= 20 && bodyText.includes(needle);
+
+      // 提示文案的候选范围：表单容器 + 可见的消息类元素
+      const scope = [];
+      const submitEl = c.submitSel ? q(c.submitSel) : null;
+      const form = submitEl && submitEl.closest ? submitEl.closest('form') : null;
+      if (form) scope.push(form);
+      const msgSel = '[role="alert"], .notice, .message, .error, .warning, [class*="error"], [class*="notice"], [class*="message"], [id*="error"], [id*="message"]';
+      for (const el of qa(msgSel)) {
+        if (el.offsetParent !== null) scope.push(el);
+      }
+      const hints = c.hints || {};
+      let hint = '';
+      let hintText = '';
+      outer:
+      for (const el of scope) {
+        const t = flat(el.innerText || el.textContent);
+        if (!t || t.length > 400) continue; // 过长的是整块内容，不是一句提示
+        const lower = t.toLowerCase();
+        for (const cat of ['failed', 'pending', 'ok']) { // 失败优先，避免「失败」里带成功词
+          const hit = (hints[cat] || []).find((p) => lower.includes(String(p).toLowerCase()));
+          if (hit) { hint = cat; hintText = t.slice(0, 120); break outer; }
+        }
+      }
+
+      const ta = q('#comment') || q('textarea[name="comment"]') || qa('textarea')[0];
+      const textareaHasComment = !!(ta && c.commentText && ta.value && ta.value.trim() === String(c.commentText).trim());
+      const formPresent = !!submitEl;
+      return { ok: true, url: location.href, commentAppeared, hint, hintText, textareaHasComment, formPresent };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  }
+
+  window.__BCM_PUB__ = { detect, fill, submit, probeSubmit, cleanup, markForm, locateLink };
 })();

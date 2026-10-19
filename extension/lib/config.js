@@ -37,6 +37,7 @@ export const LIMITS = {
   articleTextChunk: 3000,// 送 AI 的正文截断长度
   discoverHtmlChunk: 20000,
   pageSettleMs: 1200,    // 注入前等待页面渲染时间
+  submitProbeDelayMs: 3000, // Submit 后的结果探测等待（评论区异步上屏 / 提示文案渲染）
   locateTimeoutMs: 8000, // 「定位同行网站」面板直连注入超时：渲染进程假死时 executeScript 可能永不返回
   aiReasoningEffort: 'low', // 思考模型（如 GLM）的推理强度：压低避免思考 token 吃光 max_tokens 导致 content 为空
 };
@@ -100,3 +101,17 @@ export const PUBLISH_SELECTORS = {
 
 // 「需要登录才能评论」的提示文案关键词（小写匹配）
 export const LOGIN_HINTS = ['log in to leave a comment', 'must be logged in', '请登录后发表评论', '登录后才能评论'];
+
+/**
+ * Submit 后的结果探测文案（小写子串匹配，只在消息类元素 / 表单容器里找，不扫正文）。
+ * 用途：区分「真提交成功 / 进审核 / 被拦失败」，避免把审核和垃圾评论都记成已发布。
+ */
+export const SUBMIT_HINTS = {
+  pending: ['awaiting moderation', 'awaiting approval', 'awaiting review', 'will be reviewed',
+    'queued for moderation', '等待审核', '待审核', '审核后', '需要审核', '需等待审核'],
+  ok: ['comment posted', 'comment submitted', 'your comment has been', 'thanks for your comment',
+    'thank you for your comment', '评论已提交', '评论提交成功', '提交成功', '发表成功'],
+  failed: ['akismet', 'marked as spam', 'looks like spam', 'duplicate comment', 'too quickly',
+    'rate limit', 'comment could not be', '评论提交失败', '提交失败', '请填写', '必须填写',
+    'you must be logged in'],
+};

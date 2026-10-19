@@ -138,6 +138,7 @@ export const MESSAGES = {
   asstNoForm: { zh: '未自动找到评论表单：可人工定位表单后点「AI 识别评论表单」重试，或「AI 生成评论」后复制手动粘贴', en: 'No comment form found: locate it manually and retry "AI detect form", or copy a generated comment and paste it yourself' },
   asstAlreadyPublished: { zh: '提示：该页面已发布过当前目标链接，注意避免重复评论', en: 'Note: this page already has your target link published — avoid duplicate comments' },
   asstSubmitted: { zh: '✓ 已提交。可点「换一个」继续下一条未发布资源', en: '✓ Submitted. Click "Pick next" to continue with another unpublished resource' },
+  asstSubmittedPending: { zh: '✓ 已提交，但页面提示评论需审核（已记为已发布，不会再重试）。可点「换一个」继续下一条', en: '✓ Submitted, page says it awaits moderation (recorded as published, will not retry). Click "Pick next" to continue' },
   asstSkipped: { zh: '已跳过。可点「换一个」继续下一条', en: 'Skipped. Click "Pick next" to continue' },
   stepSummarize: { zh: '获取标题与摘要', en: 'Get title & summary' },
   stepDetect: { zh: 'AI 识别评论表单', en: 'AI detect form' },

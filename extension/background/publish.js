@@ -7,9 +7,11 @@
  *   （同一步骤的并发触发由 stepBusy 去重）；「自动填写表单」需评论已生成，
  *   填表成功后进入 awaiting_review 等人工 Submit / Skip（此阶段步骤仍可重跑并覆盖重填）。
  *   Submit 成功写 published 表（按 [url, targetUrl] 防重复；不要求页面在资源库中，
- *   同行域名取面板「定位同行网站」输入框的值，空则回落会话 refDomain）；页面不在资源库时
+ *   同行域名取面板「定位同行网站」输入框的值，空则回落会话 refDomain）——但先要探测提交结果：
+ *   确认成功(ok)/需审核(pending) 才计为已发布并记入 published.status，失败(failed)/无法判定(unknown)
+ *   不写 published、保留表单让人工确认（避免把审核/失败当成功）；页面不在资源库时
  *   还会补录进 analysis 表当资源（ready，按同行域名归档），并把这次发布记进
- *   chrome.storage.local 的 lastPublish（url/目标地址/任务名/时间）；助手页底部「备注」
+ *   chrome.storage.local 的 lastPublish（url/目标地址/任务名/时间/状态）；助手页底部「备注」
  *   随时给上次发布打标记（如「有审核」「失败」），不要求当前标签页还停在该资源页；
  *   Skip 仅清理页面标记；「标记为无效资源」停用 analysis 记录；
  *   「标注为已发过」不经提交流程，直接往 published 表补一条记录（已有同主键记录则拒绝）。
@@ -20,9 +22,9 @@
  *   检测到验证码只提示不阻断（人工可在页面里完成验证后继续执行步骤）。
  */
 import { getState, addLog } from '../lib/storage.js';
-import { PUBLISH_SELECTORS } from '../lib/config.js';
+import { PUBLISH_SELECTORS, SUBMIT_HINTS, LIMITS } from '../lib/config.js';
 import { idbGet, idbPut, idbPutAll, idbGetAll } from '../lib/idb.js';
-import { fmtDateTime, samePageUrl } from '../lib/util.js';
+import { fmtDateTime, samePageUrl, classifySubmitResult, sleep, waitTabComplete } from '../lib/util.js';
 import { detectForm, generateComment, generateIdentity, summarizeArticle, translateComment } from '../lib/openrouter.js';
 
 /** AI 表单识别失败时的兜底选择器（WordPress 默认评论表单） */
@@ -138,12 +140,55 @@ export class PublishAssistant {
    * 不要求 url 在资源库（analysis 表）中——手动打开的资源页同样落库；
    * targetDomain = 同行网站域名（面板「定位同行网站」输入框的值，空则回落会话 refDomain）。
    */
-  async markPublished(url, targetUrl, taskName, targetDomain) {
+  async markPublished(url, targetUrl, taskName, targetDomain, status = 'ok', failReason = '') {
     try {
-      await idbPut('published', { url, targetUrl, targetDomain: targetDomain || '', taskName: taskName || '', publishedAt: fmtDateTime() });
+      await idbPut('published', { url, targetUrl, targetDomain: targetDomain || '', taskName: taskName || '', publishedAt: fmtDateTime(), status, failReason });
     } catch (e) {
       addLog('publish', `published 表写入失败：${e.message}`, 'warn', url);
     }
+  }
+
+  /**
+   * Submit 后探测提交结果：等页面稳定 → 按原框架/主框架重注入后跑 probeSubmit，
+   * 页面已跳转时原框架注入会失败，回退到主框架（必要时等加载完成）。
+   * 返回探测信号（可能为空对象 → 交由 classifySubmitResult 判为 unknown）。
+   */
+  async probeSubmitResult(tabId, frameId, submitted) {
+    const observed = { commentAppeared: false, hint: '', hintText: '', formPresent: false, textareaHasComment: false };
+    await sleep(LIMITS.submitProbeDelayMs);
+    const args = {
+      commentText: (submitted && submitted.commentText) || '',
+      submitSel: (submitted && submitted.submitSel) || '',
+      hints: SUBMIT_HINTS,
+    };
+    const absorb = (results) => {
+      for (const r of Array.isArray(results) ? results : [results]) {
+        const d = r && r.result;
+        if (!d || !d.ok) continue;
+        observed.commentAppeared = observed.commentAppeared || !!d.commentAppeared;
+        observed.formPresent = observed.formPresent || !!d.formPresent;
+        observed.textareaHasComment = observed.textareaHasComment || !!d.textareaHasComment;
+        if (!observed.hint && d.hint) { observed.hint = d.hint; observed.hintText = d.hintText || ''; }
+      }
+      return Object.values(observed).some((v) => v === true) || !!observed.hint;
+    };
+    const tryProbe = async (target, allFrames = false) => {
+      try {
+        const results = await chrome.scripting.executeScript({
+          target: allFrames ? { ...target, allFrames: true } : target,
+          func: (c) => window.__BCM_PUB__ && window.__BCM_PUB__.probeSubmit(c),
+          args: [args],
+        });
+        return absorb(results);
+      } catch { return false; }
+    };
+    // 表单未提交成功的页面不会跳转，先在原框架探测；失败（框架被销毁/已跳转）再回主框架
+    if (await tryProbe({ tabId, frameIds: [frameId || 0] })) return observed;
+    await waitTabComplete(tabId, LIMITS.navTimeoutMs).catch(() => {});
+    await this.injectAll(tabId).catch(() => {});
+    if (await tryProbe({ tabId })) return observed;
+    await tryProbe({ tabId }, true);
+    return observed;
   }
 
   /** 发现验证码：把 analysis 表里的资源结论改为 captcha（保留 enabled 标记） */
@@ -319,7 +364,7 @@ export class PublishAssistant {
           addLog('ai', `身份生成失败，使用设置里的默认身份：${e.message}`, 'warn', url);
           identity = { name: st.settings.identity.name, email: st.settings.identity.email };
         }
-        identity.website = ''; // 网址字段留空，链接只通过评论正文的 <a> 传递
+        identity.website = cfg.targetUrl || st.settings.identity.website || ''; // 填网址栏（留链靠它）
         // 评论译文：仅展示给用户看（评论语言跟随文章，用户未必读得懂），不参与填表；
         // 文章语言与阅读语言一致时跳过；翻译失败不影响主流程
         let translation = '';
@@ -386,25 +431,42 @@ export class PublishAssistant {
         // 页面可能在填表后被重载过（WAF 校验/站点跳转）：提交前确保注入还在
         await this.injectAll(tab.id).catch(() => {});
         // 提交在表单所在框架执行（iframe 里的表单在对应框架提交）
-        const s = await this.frameCall(tab.id, (rt.manual && rt.manual.frameId) || 0, 'submit');
+        const frameId = (rt.manual && rt.manual.frameId) || 0;
+        const s = await this.frameCall(tab.id, frameId, 'submit');
         if (s && s.ok) {
-          submitted = true;
           const refDomain = (domain || '').trim() || rt.refDomain || '';
-          await this.markPublished(rt.resourceUrl, cfg.targetUrl, cfg.name, refDomain);
-          // 页面不在资源库（手动打开的资源页）时补录为 ready 资源，之后资源库/「换一个」都能用上
-          await this.ensureAnalysisResource(rt.resourceUrl, refDomain);
-          // 记下「上次发布」：助手页备注按钮的标记对象（与当前标签页解耦，之后随时可改备注）
-          getState().lastPublish = {
-            url: rt.resourceUrl,
-            targetUrl: cfg.targetUrl,
-            taskName: cfg.name,
-            publishedAt: fmtDateTime(),
-            note: '',
-          };
-          addLog('publish', '✓ 人工确认，已提交', 'success', rt.resourceUrl);
-          rt.uiStatus = { key: 'asstSubmitted' };
-          // 已提交成功的评论作废：强制重新生成，避免页面刷新后误重复提交同一条
-          rt.manual = { ...(rt.manual || {}), comment: null, translation: '', identity: null };
+          // 探测提交结果：确认成功/需审核才计为已发布；失败/无法判定不写 published，留人工确认
+          const cls = classifySubmitResult(await this.probeSubmitResult(tab.id, frameId, s));
+          addLog('publish', `提交结果：${cls.status}（${cls.reason}）`, cls.status === 'failed' ? 'warn' : 'info', rt.resourceUrl);
+          if (cls.status === 'ok' || cls.status === 'pending') {
+            submitted = true;
+            await this.markPublished(rt.resourceUrl, cfg.targetUrl, cfg.name, refDomain, cls.status, cls.reason);
+            // 页面不在资源库（手动打开的资源页）时补录为 ready 资源，之后资源库/「换一个」都能用上
+            await this.ensureAnalysisResource(rt.resourceUrl, refDomain);
+            // 记下「上次发布」：助手页备注按钮的标记对象（与当前标签页解耦，之后随时可改备注）
+            getState().lastPublish = {
+              url: rt.resourceUrl,
+              targetUrl: cfg.targetUrl,
+              taskName: cfg.name,
+              publishedAt: fmtDateTime(),
+              status: cls.status,
+              note: cls.status === 'pending' ? '有审核' : '',
+            };
+            rt.uiStatus = cls.status === 'pending' ? { key: 'asstSubmittedPending' } : { key: 'asstSubmitted' };
+            // 已提交的评论作废：强制重新生成，避免页面刷新后误重复提交同一条
+            rt.manual = { ...(rt.manual || {}), comment: null, translation: '', identity: null };
+          } else {
+            // 失败/无法判定：不写 published（避免「换一个」把它当已发布跳过），把结论告知人工
+            addLog('publish', cls.status === 'failed'
+              ? `✗ 提交后检测到失败：${cls.reason}（表单内容仍在页面上，可检查后重试）`
+              : `？ 提交后无法确认结果：${cls.reason}（请到页面上确认；确认已发布可点「标注为已发过」，否则可重试 Submit）`,
+              cls.status === 'failed' ? 'error' : 'warn', rt.resourceUrl);
+            rt.uiStatus = cls.status === 'failed'
+              ? { text: `提交后检测到失败：${cls.reason}；表单仍在页面上，可检查后重试 Submit（不会记为已发布）` }
+              : { text: `提交后无法确认是否成功（${cls.reason}）：请到页面上确认；确认已发布请点「标注为已发过」，否则可重试 Submit` };
+            await this.notify(['publishRuntime', 'logs']);
+            return { ok: true };
+          }
         } else {
           // 提交失败时表单已填好，保留 awaiting_review 让人工检查后再点 Submit 或手动提交
           addLog('publish', `✗ 提交失败：${(s && s.error) || '未知'}（表单内容仍在页面上，可检查后重试）`, 'error', rt.resourceUrl);
@@ -484,7 +546,7 @@ export class PublishAssistant {
       }
       const rt = getState().publishRuntime;
       const refDomain = (domain || '').trim() || (rt && rt.refDomain) || '';
-      await this.markPublished(url, cfg.targetUrl, cfg.name, refDomain);
+      await this.markPublished(url, cfg.targetUrl, cfg.name, refDomain, 'manual', '人工标注为已发过');
       addLog('publish', '已标注为已发过（记入 published 表）', 'info', url);
       if (rt && rt.resourceUrl === url) {
         rt.uiStatus = { key: 'asstPublishedMarked' };

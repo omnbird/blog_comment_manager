@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   truncate, hostMatches, samePageUrl, extractUrlsDeep, extractCommenterSites,
-  toCSV, fmtTime, fmtDate, parseDelimited, mapResourceRows,
+  toCSV, fmtTime, fmtDate, parseDelimited, mapResourceRows, classifySubmitResult,
 } from '../extension/lib/util.js';
 
 test('truncate 截断并加省略号', () => {
@@ -142,4 +142,28 @@ test('mapResourceRows：无表头 / 空输入不报错', () => {
   const r = mapResourceRows([['URL'], ['https://a.com/x']]);
   assert.equal(r.resources.length, 1);
   assert.equal(r.resources[0].targetDomain, '');
+});
+
+// ---------------- Submit 结果判定：不把审核/失败当成功 ----------------
+
+test('classifySubmitResult：提示优先于其它信号（失败 > 审核 > 成功）', () => {
+  assert.equal(classifySubmitResult({ hint: 'failed' }).status, 'failed');
+  assert.equal(classifySubmitResult({ hint: 'pending' }).status, 'pending');
+  assert.equal(classifySubmitResult({ hint: 'ok' }).status, 'ok');
+  // 即使评论区看似出现了内容，「失败」提示仍优先（防误判）
+  assert.equal(classifySubmitResult({ hint: 'failed', commentAppeared: true }).status, 'failed');
+});
+
+test('classifySubmitResult：无提示时用页面信号推断', () => {
+  assert.equal(classifySubmitResult({ commentAppeared: true }).status, 'ok');
+  assert.equal(classifySubmitResult({ textareaHasComment: true, formPresent: true }).status, 'failed');
+  assert.equal(classifySubmitResult({ formPresent: true }).status, 'unknown');
+  assert.equal(classifySubmitResult({}).status, 'unknown');
+  assert.equal(classifySubmitResult(null).status, 'unknown');
+});
+
+test('classifySubmitResult：带原因文案', () => {
+  const r = classifySubmitResult({ hint: 'pending', hintText: 'Your comment is awaiting moderation' });
+  assert.equal(r.status, 'pending');
+  assert.equal(r.reason, 'Your comment is awaiting moderation');
 });

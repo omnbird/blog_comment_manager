@@ -264,3 +264,24 @@ export function mapResourceRows(matrix) {
   }
   return { resources: out, total: Math.max(0, rows.length - headerIdx - 1), skipped, duplicates };
 }
+
+// ---------------- Submit 结果判定（避免把审核/失败都当成功） ----------------
+
+/**
+ * 把页面探测到的信号映射为 published.status：
+ *  ok      = 确认已发布（页面出现成功提示，或评论区已出现该评论）
+ *  pending = 已提交但需审核（页面提示等待审核）
+ *  failed  = 疑似被拦/未提交（错误提示，或提交后评论仍留在输入框中）
+ *  unknown = 无法判定（表单还在但无明确提示；单列出来，不当成功处理）
+ * obs = publisher.js probeSubmit 的返回：{ hint, hitText, commentAppeared, textareaHasComment, formPresent }
+ */
+export function classifySubmitResult(obs) {
+  const o = obs || {};
+  if (o.hint === 'failed') return { status: 'failed', reason: o.hintText || '页面提示提交失败' };
+  if (o.hint === 'pending') return { status: 'pending', reason: o.hintText || '页面提示评论需审核' };
+  if (o.hint === 'ok') return { status: 'ok', reason: o.hintText || '页面提示提交成功' };
+  if (o.commentAppeared) return { status: 'ok', reason: '评论区已出现该评论' };
+  if (o.textareaHasComment) return { status: 'failed', reason: '提交后评论仍在输入框中，疑似未提交成功' };
+  if (o.formPresent) return { status: 'unknown', reason: '提交后表单仍在，未看到成功/失败提示' };
+  return { status: 'unknown', reason: '提交后未探测到明确结果' };
+}
