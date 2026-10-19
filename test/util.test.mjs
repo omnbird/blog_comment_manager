@@ -54,6 +54,13 @@ test('extractCommenterSites 提取评论者域名并排除本站', () => {
   assert.deepEqual(sites, ['foodblog.com']);
 });
 
+test('extractCommenterSites：昵称链接数组去重、排除本站子域名/社交平台/非网页协议', () => {
+  assert.deepEqual(extractCommenterSites([
+    'https://www.mysite.org/about', 'https://mysite.org/second', 'https://sub.self.post/profile',
+    'https://facebook.com/u', 'mailto:hi@x.org', 'https://wordpress.com/u', 'https://other.net/feed',
+  ], 'self.post'), ['mysite.org']);
+});
+
 test('toCSV 带 BOM、表头与引号转义', () => {
   const csv = toCSV([
     { url: 'https://a.com/x"1",2', domain: 'a.com', type: 'blog_comment', status: 'ready', addedAt: 1700000000000, publishedAt: 0 },

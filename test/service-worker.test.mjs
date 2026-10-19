@@ -73,6 +73,18 @@ test('getSnapshot：空闲时按 IndexedDB 口径刷新四个统计', async () =
   assert.equal(c.matched, 2);    // analysis 中 ready/captcha（与资源库筛选一致）
 });
 
+test('getSnapshot/getSeeds：种子数量来自 IDB，列表按发现时间倒序', async () => {
+  await idbPutAll('seeds', [
+    { domain: 'old.org', fromUrl: 'https://a.com/1', seenAt: 1 },
+    { domain: 'new.org', fromUrl: 'https://a.com/2', seenAt: 2 },
+  ]);
+  resetStatsRefreshDebounce();
+  const snap = await sendMsg({ type: 'getSnapshot' });
+  assert.equal(snap.snapshot.collect.seeds, 2);
+  const list = await sendMsg({ type: 'getSeeds' });
+  assert.deepEqual(list.seeds.map((r) => r.domain), ['new.org', 'old.org']);
+});
+
 test('getSnapshot：运行中不刷新，保持运行态计数', async () => {
   const cs = getState().collectState;
   cs.status = 'running';

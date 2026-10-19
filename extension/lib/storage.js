@@ -10,7 +10,7 @@ const STORAGE_KEY = 'bcm_store';
 
 const EMPTY_COLLECT = () => ({
   status: 'idle',        // idle | running | stopping
-  mode: 'collect',       // collect=抓外链数据 / analyze=逐条分析
+  mode: 'collect',       // collect=抓外链数据 / analyze=逐条分析 / seeds=从资源库扫描种子
   targetDomain: '',
   provider: 'semrush',
   phase: '',             // 当前阶段文案，如「正在分析外链页面...」
@@ -19,7 +19,9 @@ const EMPTY_COLLECT = () => ({
   matched: 0,
   queued: 0,
   queue: [],
-  seeds: [],             // 滚雪球发现的同行域名
+  domainQueue: [],       // 滚雪球待查域名 {domain, depth}，小队列（上限见 LIMITS）
+  pendingDomain: null,   // SW 回收发生在出队与打开下一个域名之间时的恢复标记
+  snowball: { enabled: false, maxDepth: 2, currentDepth: 0, rootDomain: '', visited: [] },
   seen: [],              // 已见过的外链 URL（去重）
   providerTabId: null,
   analyzeTabId: null,
@@ -57,6 +59,7 @@ export async function load() {
       logs: saved.logs || [],
     });
   }
+  delete state.collectState.seeds; // 旧版空数组不再作为种子来源，统一用 IDB seeds 表
   state.loaded = true;
   await migrateBacklinksToIdb(saved);
   await dropLegacyTasks(saved);
@@ -121,7 +124,8 @@ export async function clearAll() {
   state.publishRuntime = null;
   state.lastPublish = null;
   state.logs = [];
-  for (const s of ['backlinks', 'analysis', 'published', 'templates']) idbClear(s).catch(() => {});
+  // 等待清空所有表后才回包，否则快照仍能读到旧记录、后台残留任务也可能再次写回
+  await Promise.all(['backlinks', 'analysis', 'published', 'templates', 'seeds'].map((s) => idbClear(s)));
 }
 
 // ---------- 日志 ----------

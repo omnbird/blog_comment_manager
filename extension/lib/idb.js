@@ -1,20 +1,22 @@
 /**
  * IndexedDB 轻量封装：持久存储（Service Worker 中可用）。
- * 库 bcm-idb（v3）；stores：
+ * 库 bcm-idb（v4）；stores：
  *  - backlinks：已发现外链，主键 [targetDomain, url]（按域名归档、同域 url 去重、覆盖写）
  *  - analysis ：分析结论 + 可用资源（含 enabled 启停标记），主键 [targetDomain, url]
  *  - published：已发过的外链 {url, targetUrl, targetDomain, taskName, publishedAt}（publishedAt 为本地日期时间字符串，targetDomain 为同行网站域名），主键 [url, targetUrl]
  *  - templates：发布任务模板 {name, targetUrl, siteIntro, mainKeyword, mode, updatedAt}，主键 name
+ *  - seeds：从评论区发现的站长域名，主键 domain（来源页/深度/发现时间）
  * v1 → v2：resources 表废弃（可用资源复用 analysis 表），其中已发布记录迁入 published 后删表
- * v2 → v3：新增 templates 表
+ * v2 → v3：新增 templates 表；v3 → v4：新增 seeds 表（不改旧表）
  */
 const DB_NAME = 'bcm-idb';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_META = [
   ['backlinks', ['targetDomain', 'url']],
   ['analysis', ['targetDomain', 'url']],
   ['published', ['url', 'targetUrl']],
   ['templates', 'name'],
+  ['seeds', 'domain'],
 ];
 let dbPromise = null;
 

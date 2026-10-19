@@ -92,13 +92,16 @@ export function extractUrlsDeep(obj, { excludeHosts = [], excludeDomains = [] } 
 export function extractCommenterSites(html, pageHost = '') {
   const out = new Set();
   try {
-    const re = /<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>/gi;
-    let m;
-    while ((m = re.exec(html))) {
+    // 优先传评论者昵称链接数组；旧调用仍可传评论区 HTML 字符串作兜底
+    const links = Array.isArray(html) ? html : [...String(html || '').matchAll(/<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>/gi)].map((m) => m[1]);
+    for (const href of links) {
       try {
-        const u = new URL(m[1]);
-        if (u.hostname !== pageHost && !/wp\.login|wordpress|feed|\.xml$/i.test(u.hostname + u.pathname)) {
-          out.add(u.hostname.replace(/^www\./, ''));
+        const u = new URL(href);
+        const host = u.hostname.toLowerCase().replace(/^www\./, '');
+        if (/^https?:$/.test(u.protocol) && !hostMatches(host, pageHost)
+          && !/wp\.login|wordpress|feed|\.xml$/i.test(host + u.pathname)
+          && !/^(facebook|twitter|x|instagram|youtube|linkedin|pinterest)\.com$/i.test(host)) {
+          out.add(host);
         }
       } catch { /* ignore */ }
     }

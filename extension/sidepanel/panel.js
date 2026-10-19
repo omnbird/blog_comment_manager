@@ -18,6 +18,9 @@ let snap = null;
 const filters = { type: 'all', status: null };
 // 资源库列表：点击「资源库」Tab 时从 IndexedDB analysis 表加载（不经快照内存态）
 let libraryRows = null;
+let seedRows = [];
+let lastSeedCount = -1;
+let chosenSeed = ''; // 手动选中的候选域名：避免无关快照把输入框重置为上轮域名
 // 资源库分组折叠状态（面板会话内存，按同行域名记忆）
 const collapsedGroups = new Set();
 // 当前激活标签页 URL（助手页的默认操作对象；仅 http/https 可注入）
@@ -71,16 +74,31 @@ function render() {
 }
 
 /* ---- 收集 ---- */
+function renderSeedList() {
+  $('#seed-list').innerHTML = seedRows.map((s) =>
+    `<div><button class="btn btn-ghost btn-sm" data-seed="${esc(s.domain)}" title="${t('seedSelect')}">${esc(s.domain)}</button> <small>${esc(s.fromUrl || '')}</small></div>`).join('');
+}
+
+async function loadSeeds() {
+  try {
+    const res = await send({ type: 'getSeeds' });
+    if (res?.ok) { seedRows = res.seeds || []; renderSeedList(); }
+  } catch { /* 收集工作不受列表读取失败影响 */ }
+}
+
 function renderCollect() {
   const c = snap.collect;
   const running = c.status === 'running';
   const stopping = c.status === 'stopping';
-  const busy = running || stopping;
+  const transitioning = c.status === 'idle' && !!c.snowball?.enabled;
+  const busy = running || stopping || transitioning;
   const mode = c.mode || 'collect';
   const collectRunning = busy && mode === 'collect';
   const analyzeRunning = busy && mode === 'analyze';
+  const seedRunning = busy && mode === 'seeds';
 
-  $('#collect-domain').value = c.targetDomain || $('#collect-domain').value;
+  if (busy || !chosenSeed) $('#collect-domain').value = c.targetDomain || $('#collect-domain').value;
+  if (busy && c.targetDomain === chosenSeed) chosenSeed = '';
   $('#collect-provider').value = c.provider || 'semrush';
   $('#collect-provider').disabled = busy;
   $('#collect-domain').disabled = busy;
@@ -103,16 +121,22 @@ function renderCollect() {
   btn.textContent = collectRunning ? t('stopCollect') : t('startCollect');
   btn.classList.toggle('btn-danger', collectRunning);
   btn.classList.toggle('btn-primary', !collectRunning);
-  btn.disabled = analyzeRunning;
+  btn.disabled = stopping || analyzeRunning || seedRunning;
 
   const abtn = $('#btn-analyze');
   abtn.textContent = analyzeRunning ? t('stopAnalysis') : t('startAnalysis');
-  abtn.disabled = collectRunning;
+  abtn.disabled = stopping || collectRunning || seedRunning;
+  $('#snowball-enabled').disabled = busy;
+  $('#snowball-depth').disabled = busy;
+  const scanBtn = $('#btn-scan-seeds');
+  scanBtn.disabled = stopping || (busy && !seedRunning);
+  scanBtn.textContent = t(seedRunning ? 'stopSeedScan' : 'scanSeeds');
 
-  const phaseKey = busy ? (c.phase || 'phaseAnalyzing') : '';
+  const phaseKey = transitioning ? 'snowballTransition' : (busy ? (c.phase || 'phaseAnalyzing') : '');
   $('#collect-phase').textContent = busy
     ? t(phaseKey)
-    : (c.status === 'idle' && (c.phase === 'collectDone' || c.phase === 'analysisDone') ? t(c.phase) : t('statusIdle'));
+    : (c.status === 'idle' && ['collectDone', 'analysisDone', 'seedScanDone', 'collectFailed'].includes(c.phase)
+      ? t(c.phase) : t('statusIdle'));
   $('#collect-dot').classList.toggle('idle', !busy);
 
   $('#st-discovered').textContent = c.discovered;
@@ -126,6 +150,10 @@ function renderCollect() {
     seedEl.textContent = `❄ ${c.seeds} ${t('seedHint')}`;
   } else {
     seedEl.hidden = true;
+  }
+  if (c.seeds !== lastSeedCount) {
+    lastSeedCount = c.seeds;
+    void loadSeeds();
   }
 }
 
@@ -233,6 +261,120 @@ let asstTaskCollapsed = true;  // 「当前任务」详情折叠状态（默认�
 let asstTaskTouched = false;   // 用户手动折叠过则不再自动展开
 let asstNoteKey = '';          // 已同步进备注输入框的「上次发布」标识（url+时间）：换了新发布记录时把输入框重置为该记录的备注/默认值
 let asstLocateUrl = '';        // 已回填过同行域名的资源 url：切换绑定资源时把域名输入框重置为会话 refDomain
+let batchRun = null;           // 仅在面板打开时存活：每条准备后必须等人工 Submit/Skip
+let batchDecisionBusy = false; // 防止重复点击 Submit/Skip 触发并发提交
+let batchStarting = false;     // 拉队列期间防重复启动
+
+/** 批量准备只在侧栏文档存活，不自动 Submit；关闭侧栏即停。 */
+function renderBatch() {
+  const b = batchRun;
+  $('#batch-start').disabled = !!b || batchStarting || !activeTabUrl;
+  $('#batch-stop').disabled = !b;
+  $('#batch-skip').disabled = !b || (!b.waiting && !b.error);
+  const progress = $('#batch-progress');
+  progress.hidden = !b;
+  if (b) progress.textContent = t('batchProgress', {
+    n: b.index + 1, total: b.queue.length,
+    status: b.error ? t('batchFailed', { reason: b.error }) : t(b.waiting ? 'batchWaiting' : 'batchPreparing'),
+  });
+}
+
+function stopBatch() {
+  batchRun = null;
+  renderAssistant();
+}
+
+async function prepareBatchItem(b) {
+  if (batchRun !== b) return;
+  if (b.index >= b.queue.length) {
+    const count = b.queue.length;
+    stopBatch();
+    toast(t('batchDone', { n: count }), 'success');
+    return;
+  }
+  b.waiting = false;
+  b.error = '';
+  renderAssistant();
+  const item = b.queue[b.index];
+  try {
+    const checkTab = async (requireUrl = false) => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab || tab.id !== b.tabId || (requireUrl && !samePageUrl(tab.url, item.url))
+        || currentTaskFromFields().targetUrl !== b.targetUrl) {
+        throw new Error('标签页已切换或页面已跳转，批量已暂停');
+      }
+      return tab;
+    };
+    await checkTab();
+    const nav = await withTimeout(send({ type: 'pub:navigate', url: item.url, refDomain: item.targetDomain, expectedTabId: b.tabId }), 15000);
+    if (!nav?.ok) throw new Error(nav?.error || '打开资源失败');
+    const deadline = Date.now() + LIMITS.navTimeoutMs;
+    while (Date.now() < deadline) {
+      if (batchRun !== b) return;
+      const tab = await checkTab();
+      if (samePageUrl(tab.url, item.url) && tab.status === 'complete') break;
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+    const tab = await checkTab(true);
+    if (tab.status !== 'complete') throw new Error('页面加载超时');
+    // 每一步完成后检查批量开关与当前标签页；任一步失败暂停，不自动跳过也不自动提交
+    for (const step of ['summarize', 'genComment', 'detectForm', 'fill']) {
+      if (batchRun !== b) return;
+      await checkTab(true);
+      const ms = (Number(snap?.settings?.aiTimeoutMs) || 20000) * 3 + 30000;
+      const result = await withTimeout(send({ type: 'pub:step', step, expectedTabId: b.tabId }), ms);
+      if (!result?.ok) throw new Error(result?.error || `步骤 ${step} 失败`);
+    }
+    if (batchRun !== b) return;
+    await checkTab(true);
+    const state = await send({ type: 'getSnapshot' });
+    if (state?.snapshot) applySnapshot(state.snapshot);
+    if (state?.snapshot?.publish?.stage !== 'awaiting_review'
+      || !samePageUrl(state.snapshot.publish.resourceUrl, item.url)) {
+      throw new Error('表单没有进入待确认状态');
+    }
+    b.waiting = true;
+  } catch (e) {
+    if (batchRun !== b) return;
+    b.error = e.message || '未知错误';
+  }
+  renderAssistant();
+}
+
+async function startBatch() {
+  if (batchRun || batchStarting) return;
+  batchStarting = true;
+  renderAssistant();
+  try {
+    const task = currentTaskFromFields();
+    if (!/^https?:\/\//i.test(task.targetUrl)) throw new Error('请先填写并保存「当前任务」的目标地址');
+    if (!snap?.settings?.hasKey) throw new Error('请先在设置页配置 OpenRouter Key');
+    // 提交当前表单字段，避免失焦保存仍在路上；不允许空目标的批量操作
+    const saved = await send({ type: 'setAssistantTask', ...task });
+    if (!saved?.ok) throw new Error(saved?.error || '任务保存失败');
+    const res = await send({ type: 'getBatchQueue' });
+    if (!res?.ok) throw new Error(res?.error || '读取资源库失败');
+    if (!res.resources?.length) return toast(t('batchEmpty'), 'error');
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || !/^https?:/.test(tab.url || '')) throw new Error('请先切换到可导航的网页标签页');
+    const b = { queue: res.resources, index: 0, tabId: tab.id, targetUrl: task.targetUrl, waiting: false, error: '' };
+    batchRun = b;
+    activateTab('assistant');
+    void prepareBatchItem(b);
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    batchStarting = false;
+    renderAssistant();
+  }
+}
+
+function skipBatchItem() {
+  const b = batchRun;
+  if (!b || (!b.waiting && !b.error)) return;
+  b.index++;
+  void prepareBatchItem(b);
+}
 
 function activateTab(name) {
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
@@ -268,6 +410,9 @@ function renderAssistant() {
   fillIfIdle('#at-url', at.targetUrl);
   fillIfIdle('#at-intro', at.siteIntro);
   fillIfIdle('#at-keyword', at.mainKeyword);
+  for (const sel of ['#at-name', '#at-url', '#at-intro', '#at-keyword', '#asst-tpl', '#asst-tpl-save', '#asst-tpl-del']) {
+    $(sel).disabled = !!batchRun || batchStarting;
+  }
 
   // 「当前任务」详情折叠：未配置任务时强制展开引导填写；收起时标题行显示任务名摘要
   if (!asstTaskTouched && !at.name && !at.targetUrl) asstTaskCollapsed = false;
@@ -308,7 +453,7 @@ function renderAssistant() {
     const step = b.dataset.step;
     const needComment = step === 'fill' && !(bound && (pub.manual || {}).comment);
     b.title = needComment ? t('asstStepNeedComment') : '';
-    b.disabled = !activeTabUrl || needComment || asstStepBusy === step;
+    b.disabled = !activeTabUrl || needComment || asstStepBusy === step || !!batchRun;
   });
 
   // 字段区：摘要（标题/摘要+文章语言）+ 评论字段（评论/译文/昵称+邮箱），各带复制按钮；
@@ -356,11 +501,12 @@ function renderAssistant() {
 
   // 定位同行网站 / 换一个：激活标签页是可注入网页即可用
   $('#asst-locate').disabled = !activeTabUrl;
-  $('#asst-next').disabled = !activeTabUrl;
+  $('#asst-next').disabled = !activeTabUrl || !!batchRun;
+  renderBatch();
   // Submit / Skip：仅绑定会话且 awaiting_review（表单已填好待确认）解锁
   const review = stage === 'awaiting_review';
-  $('#asst-submit').disabled = !review;
-  $('#asst-skip').disabled = !review;
+  $('#asst-submit').disabled = !review || batchDecisionBusy || (!!batchRun && !batchRun.waiting);
+  $('#asst-skip').disabled = !review || batchDecisionBusy || (!!batchRun && !batchRun.waiting);
   // 「标记为无效资源」：激活标签页是可注入网页即可用（按当前页面 URL 停用 analysis 记录，不要求绑定会话）
   $('#asst-disable').disabled = !activeTabUrl;
   // 「标注为已发过」：同口径（按当前页面 URL 往 published 表补记录，不要求绑定会话）
@@ -415,10 +561,11 @@ async function runStep(step) {
 
 /** 给 Promise 加超时：超时后以带 timeoutFlag 标记的错误 reject（面板直连注入的兜底，防止按钮卡死） */
 function withTimeout(p, ms) {
+  let timer;
   return Promise.race([
     p,
-    new Promise((_, rej) => setTimeout(() => { const e = new Error('timeout'); e.timeoutFlag = true; rej(e); }, ms)),
-  ]);
+    new Promise((_, rej) => { timer = setTimeout(() => { const e = new Error('timeout'); e.timeoutFlag = true; rej(e); }, ms); }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 /** 向标签页主框架注入 publisher（页面内幂等守卫防重复）并调 locateLink 循环标记指向该域名的锚点 */
@@ -467,15 +614,26 @@ async function runLocate() {
 }
 
 async function decide(decision) {
+  if (batchDecisionBusy) return;
+  batchDecisionBusy = true;
   await refreshActiveTab(); // 先对齐激活标签页 URL，避免面板持有过期绑定状态
+  const b = batchRun;
   try {
     // 同行域名随消息带给后台：Submit 成功时写进 published 记录（取「定位同行网站」输入框，可手改）
-    const res = await send({ type: 'pub:decision', decision, domain: $('#asst-locate-domain').value.trim() });
-    // 后台返回的具体原因优先展示（守卫拒绝会带 error），无原因才退回笼统提示
+    const res = await send({ type: 'pub:decision', decision, domain: $('#asst-locate-domain').value.trim(),
+      expectedTabId: b?.tabId });
     if (res && res.ok === false) toast(res.error || t('asstStepNoResp'), 'error');
-    // Submit 成功后备注输入框由快照里的新 lastPublish 驱动重置（renderAssistant 处理）
+    // unknown/failed 不当已发布：停在本页让人工核查，不能直接进入下一条
+    if (b && batchRun === b && b.waiting && res?.ok && (decision === 'skip' || res.submitted === true)) {
+      b.waiting = false;
+      b.index++;
+      void prepareBatchItem(b);
+    }
   } catch (e) {
     toast(e.message, 'error');
+  } finally {
+    batchDecisionBusy = false;
+    renderAssistant();
   }
 }
 
@@ -581,21 +739,24 @@ function bindEvents() {
   // 收集
   $('#btn-collect').addEventListener('click', async () => {
     const mode = snap && snap.collect ? (snap.collect.mode || 'collect') : 'collect';
-    const collectRunning = snap && snap.collect && snap.collect.status === 'running' && mode === 'collect';
+    const collectRunning = snap && snap.collect && (snap.collect.status === 'running'
+      || (snap.collect.status === 'idle' && snap.collect.snowball?.enabled)) && mode === 'collect';
     const stopping = snap && snap.collect && snap.collect.status === 'stopping';
     if (collectRunning || (stopping && mode === 'collect')) {
       await act({ type: 'stopCollect' });
     } else {
       const domain = $('#collect-domain').value.trim();
       if (!domain) return toast(t('targetDomain') + '?', 'error');
-      await act({ type: 'startCollect', domain, provider: $('#collect-provider').value });
+      await act({ type: 'startCollect', domain, provider: $('#collect-provider').value,
+        snowball: $('#snowball-enabled').checked, maxDepth: Number($('#snowball-depth').value) });
     }
   });
 
   // 分析（对已收集的数据集逐条访问 + 规则判定）
   $('#btn-analyze').addEventListener('click', async () => {
     const c = snap && snap.collect;
-    const analyzeRunning = c && c.status === 'running' && (c.mode || 'collect') === 'analyze';
+    const analyzeRunning = c && (c.status === 'running' || (c.status === 'idle' && c.snowball?.enabled))
+      && (c.mode || 'collect') === 'analyze';
     const stopping = c && c.status === 'stopping';
     if (analyzeRunning || (stopping && (c.mode || 'collect') === 'analyze')) {
       await act({ type: 'stopCollect' });
@@ -604,12 +765,24 @@ function bindEvents() {
     }
   });
 
+  $('#btn-scan-seeds').addEventListener('click', async () => {
+    const running = snap?.collect?.status === 'running' && snap.collect.mode === 'seeds';
+    await act({ type: running ? 'stopCollect' : 'scanLibrarySeeds' });
+  });
+  $('#seed-list').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-seed]');
+    if (btn) { chosenSeed = btn.dataset.seed; $('#collect-domain').value = chosenSeed; }
+  });
+
   // 助手页：步骤按钮 / 定位同行网站 / 换一个 / Submit / Skip
   document.querySelectorAll('.asst-step').forEach((b) => {
     b.addEventListener('click', () => runStep(b.dataset.step));
   });
   $('#asst-locate').addEventListener('click', runLocate);
   $('#asst-next').addEventListener('click', pickNext);
+  $('#batch-start').addEventListener('click', startBatch);
+  $('#batch-stop').addEventListener('click', stopBatch);
+  $('#batch-skip').addEventListener('click', skipBatchItem);
   $('#asst-submit').addEventListener('click', () => decide('submit'));
   $('#asst-skip').addEventListener('click', () => decide('skip'));
   $('#asst-disable').addEventListener('click', markInvalid);

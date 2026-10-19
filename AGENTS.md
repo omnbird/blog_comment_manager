@@ -7,8 +7,8 @@
 这是一个 **Chrome MV3 浏览器扩展**（无构建步骤的纯 JavaScript），一款 SEO 外链建设辅助工具「博客评论外链管理器」。核心业务链路：
 
 1. **收集**：输入同行站点域名，复用用户已打开的 Semrush 工具页（经 dash.3ue.co 共享面板），纯 DOM 抓取反向链接表格（`a[data-test-source-url]` 行，只保留「博客」标签来源），点页面「下一页」按钮自动翻页，随机间隔 3-9 秒。不构造、不重放任何接口请求。
-2. **分析**：对收集到的外链逐条访问页面，**纯规则判定**（不经 AI）：要求登录 → 跳过；无评论表单 → 不入库；有评论表单 → 命中入资源库（有验证码标记为 captcha）。来源类型已由收集阶段的 Semrush「博客」标签保证。
-3. **发布**：无后台任务队列，由侧边栏「助手」标签页驱动：资源库点 ↗（或助手页「换一个」）把**当前激活标签页**导航到资源页面 → 助手页顶部选定「当前任务」（目标地址/网站介绍/主关键词，可从模板选择/编辑）→ 人工逐步触发 AI 步骤（标题与摘要 / 识别表单 / 生成评论 / 填表）→ 检查后点 Submit / Skip；Submit 后**探测页面结果**（成功/需审核/失败/无法判定），确认成功或需审核才写 published 表将其计为已发布。
+2. **分析**：对外链逐条访问页面，**纯规则判定**（不经 AI）：要求登录 → 跳过；有评论表单或可编辑的资料页网址表单 → 作为候选入资源库（验证码记 captcha）。评论作者网址入 `seeds`，可选择从已导入的博客清单补扫种子；开启滚雪球后按深度 1–3、总域名上限 20 依次抓取/分析（需预先打开 Semrush 工具页），默认关闭。资料页仅是候选，不保证免登录或外链公开可见。
+3. **发布**：侧栏助手驱动，资源库点 ↗ /「换一个」或「批量准备」逐条打开到**当前激活标签页** → 选任务 → AI 摘要/评论/识别表单/填表 → **等待人工 Submit / Skip，绝不自动点击提交**。批量仅由侧栏调度，错误或提交结果不确定时停住，不跨页继续；关闭侧栏后不再调度下一步骤（已经发出的当前步骤可能正常收尾）。Submit 后**探测页面结果**（成功/需审核/失败/无法判定），仅成功/审核写 published。
 
 原始设计依据在 `docs/插件界面描述.md`（UI 复刻参考文档）。
 
@@ -35,7 +35,7 @@ extension/
 ├── lib/
 │   ├── config.js            # ★ 所有「待联调」的选择器、URL 模板、默认值集中在这里，联调只改这个文件
 │   ├── storage.js           # chrome.storage.local 内存镜像 + 日志操作 + 旧数据迁移（资源数据全在 IDB）
-│   ├── idb.js               # IndexedDB 轻量封装（库 bcm-idb v3，stores: backlinks / analysis / published / templates）
+│   ├── idb.js               # IndexedDB 轻量封装（库 bcm-idb v4，stores: backlinks / analysis / published / templates / seeds）
 │   ├── openrouter.js        # OpenRouter 客户端 + 四个 AI 角色（classify/formDetect/commentGen/discover）
 │   ├── i18n.js              # 中/英字典（MESSAGES）+ applyI18n
 │   ├── util.js              # URL 处理、CSV（带 BOM）、资源清单解析（parseDelimited/mapResourceRows）、tab 等待等纯函数
@@ -51,8 +51,9 @@ test/                        # Node 自带 node:test 单测（见下）
 
 - **持久化分两层**：
   - `chrome.storage.local`（key `bcm_store`）存小状态：settings / collectState / assistantTask / publishRuntime / lastPublish / logs。`lib/storage.js` 的 `state` 是它的内存镜像，**变更后必须 `save(...keys)`**；`save` 是合并写入（先 get 再展开），不要绕过它直接写 storage。旧版的任务队列（`tasks` / `activeTaskId`）已随「发布」Tab 移除，`load()` 里有一次性清理。
-  - **IndexedDB（`bcm-idb` v3）是大数据表的唯一持久层**，不进 chrome.storage、不进内存态：`backlinks`（主键 `[targetDomain, url]`）、`analysis`（同主键；命中结论 ready/captcha 的记录即「可用资源」，含 `enabled` 启停标记，默认启用）、`published`（已发过的外链，主键 `[url, targetUrl]`，Submit 后**探测结果**为 ok/pending 时写入——`status`/`failReason` 记探测结论，失败与无法判定不写、保留人工确认（避免把审核/垃圾评论当成功）；「标注为已发过」手动写时 `status='manual'`。不要求页面在资源库中，手动打开的资源页同样落库；记录的 `targetDomain` 同行网站域名取助手页「定位同行网站」输入框的值，空则回落会话 refDomain；资源库「已发布」标记与「换一个」的筛选都按当前任务判定——published 表中存在 `[url, 当前任务目标地址]` 记录才算已发布，目标地址缺省回落到设置里的身份网址）、`templates`（「当前任务」模板，主键 `name`，助手页顶部可存/选/删，同名覆盖即编辑）。绑定页面时若同 `[url, targetUrl]` 已发布过会在助手页状态行提示。资源库 UI 直读 `analysis` 表，行内删除按钮（`deleteLibraryResource`）同时删 analysis 与 backlinks 记录（只删 analysis 的话该外链会回到「队列中」，下次分析重跑回库），published 发布历史保留；v1 的 `resources` 表已废弃（升级时已发布记录自动迁入 `published` 后删表），旧版 chrome.storage 双写的 backlinks 由 `storage.js` 里的一次性迁移函数搬到 IDB。资源库还支持**导入外部资源清单**（`importResources` 消息，面板解析 CSV/TSV/XLSX 后按 `[targetDomain, url]` upsert 进 analysis 表；`lib/util.js` 的 `parseDelimited`/`mapResourceRows` 与 `lib/xlsx.js` 的零依赖 xlsx 读取负责解析，已存在记录保留 `enabled` 启停标记），用来吃第三方工具/别人分享的清单、绕开 Semrush 单点依赖。
-- **MV3 service worker 随时被回收**：所有状态落盘后才能丢；`chrome.alarms`（`bcm-tick`，30 秒）负责唤醒续跑收集队列，并把回收途中卡住的 `stopping` 状态收尾为 `idle`；`onInstalled`/`onStartup` 做断点续跑。发布无后台循环，回收不影响——publishRuntime（助手会话）落盘后重开面板照样续上。
+  - **IndexedDB（`bcm-idb` v4）是大数据表的唯一持久层**，不进 chrome.storage、不进内存态：`backlinks`（主键 `[targetDomain, url]`）、`analysis`（同主键；命中结论 ready/captcha 的记录即「可用资源」，含 `enabled` 启停标记，默认启用）、`published`（已发过的外链，主键 `[url, targetUrl]`，Submit 后**探测结果**为 ok/pending 时写入——`status`/`failReason` 记探测结论，失败与无法判定不写、保留人工确认（避免把审核/垃圾评论当成功）；「标注为已发过」手动写时 `status='manual'`。不要求页面在资源库中，手动打开的资源页同样落库；记录的 `targetDomain` 同行网站域名取助手页「定位同行网站」输入框的值，空则回落会话 refDomain；资源库「已发布」标记与「换一个」的筛选都按当前任务判定——published 表中存在 `[url, 当前任务目标地址]` 记录才算已发布，目标地址缺省回落到设置里的身份网址）、`templates`（「当前任务」模板，主键 `name`，助手页顶部可存/选/删，同名覆盖即编辑）。绑定页面时若同 `[url, targetUrl]` 已发布过会在助手页状态行提示。资源库 UI 直读 `analysis` 表，行内删除按钮（`deleteLibraryResource`）同时删 analysis 与 backlinks 记录（只删 analysis 的话该外链会回到「队列中」，下次分析重跑回库），published 发布历史保留；v1 的 `resources` 表已废弃（升级时已发布记录自动迁入 `published` 后删表），旧版 chrome.storage 双写的 backlinks 由 `storage.js` 里的一次性迁移函数搬到 IDB。资源库还支持**导入外部资源清单**（`importResources` 消息，面板解析 CSV/TSV/XLSX 后按 `[targetDomain, url]` upsert 进 analysis 表；`lib/util.js` 的 `parseDelimited`/`mapResourceRows` 与 `lib/xlsx.js` 的零依赖 xlsx 读取负责解析，已存在记录保留 `enabled` 启停标记），用来吃第三方工具/别人分享的清单、绕开 Semrush 单点依赖。
+- **滚雪球种子**：`seeds` 主键域名，保留来源 URL/深度/扫描时间/已查时间；`collectState.domainQueue`/`pendingDomain`/`snowball` 落在 chrome.storage。分析外链时提取作者网址；`scanLibrarySeeds` 可扫描已导入且尚未扫描的博客资源（一次最多 200 页，只提取，不改分析结论），不自动开启滚雪球。仅勾选「自动滚雪球」并开始新的收集才自动逐域名跑，单轮至多 20 域名，深度 1–3；停止时禁用接续。旧 v3 IDB 升级至 v4 只新增表，不删除旧数据。
+- **MV3 service worker 随时被回收**：所有状态落盘后才能丢；`chrome.alarms`（`bcm-tick`，30 秒）负责唤醒续跑收集/扫描队列及滚雪球空闲过渡态，并把卡住的 `stopping` 收尾为 `idle`；`onInstalled`/`onStartup` 做断点续跑。发布无后台循环；批量准备仅由侧栏调度（关闭后不再发下一步骤，不自动续批量），单条会话 publishRuntime 落盘。
 - **UI ↔ 后台通信**：sidepanel 用 `sendMessage` RPC（`getSnapshot`、`startCollect`、`setAssistantTask`、`setSettings` 等；助手页交互 `pub:step`/`pub:decision`/`pickNextResource` 也来自 sidepanel 的「助手」Tab）；**「定位同行网站」例外**：它是只读视觉辅助，由面板直接向当前标签页主框架注入 publisher.js 执行 `locateLink`（不经后台，避免 SW 回收丢响应把按钮卡死在「正在定位」，带 `LIMITS.locateTimeoutMs` 超时兜底；域名为空时面板直查 IDB analysis 表按 URL 取同行域名，与后台 bind 口径一致）。后台状态推送走 `chrome.runtime.sendMessage` 单向广播（`stateChanged` 快照），**不用 port 长连接**——无连接状态，SW 回收重启后新实例照样送达，面板关着时静默丢弃、打开时由 `init()` 的 `getSnapshot` 追平。**设置的唯一写入口是 `setSettings` 消息**，options 页也不得直接写 storage（会被后台内存态覆盖）。
 - **助手页（发布主操作台）**：操作对象 = 浏览器当前激活的标签页（面板用 `chrome.tabs.query` + onActivated/onUpdated 跟踪，仅 http/https 可注入）。顶部「当前任务」配置区（`assistantTask`，字段失焦即存；模板下拉选择即填充并保存），下方步骤按钮/字段复制/定位同行网站/换一个/Submit/Skip 全部作用于当前标签页。后台 `PublishAssistant` 收到步骤时取激活 tab，`publishRuntime.resourceUrl` 与该 tab URL 不一致则重新绑定（全框架注入 + 纯规则页面检测：验证码/登录/表单，只提示不阻断）；面板按快照 `publish.resourceUrl` 与当前标签页一致才算「绑定」——字段区仅绑定时展示、Submit/Skip 仅绑定且 `stage === 'awaiting_review'` 解锁、「自动填写表单」需 `manual.comment` 已生成。Submit **先探测结果再记账**：`publisher.js` 的 `submit()` 点提交并把评论正文/提交选择器带回后台，等待 `LIMITS.submitProbeDelayMs` 后由 `probeSubmitResult()` 重注入（页面已跳转则回退主框架）跑 `probeSubmit` 采集信号（`SUBMIT_HINTS` 分类的成功/审核/失败提示、评论区是否出现该评论、评论是否仍在输入框、表单是否还在），`lib/util.js` 的 `classifySubmitResult()` 映射成 `ok/pending/failed/unknown`——**ok/pending 才写 published 表**（pending 打「需审核」备注且不再重试）并作废已提交评论（强制重新生成防误重复提交），failed/unknown 不写 published（避免「换一个」当已发布跳过）并保留表单待人工确认；页面不在资源库时同时补录进 analysis 表当资源（ready，按同行域名归档，同 url 已有记录或缺同行域名则跳过），同时把这次发布记进 `lastPublish`（url/目标地址/任务名/时间/状态/备注）。**评论正文内嵌链接之外，网址栏也会填当前任务的目标地址**（`identity.website = targetUrl`，`linkMethod==='comment_body'` 时由 `publisher.js` 跳过网址栏），否则靠网址栏留链的站将拿不到外链。「将当前资源添加到资源库」按钮（`pub:addResource`）不经过发布流程、按同口径手动补录当前标签页——同行域名取「定位同行网站」右侧输入框的值（必填，空则拒绝），同 url 已在资源库则拒绝重复添加；「标注为已发过」按钮（`pub:markPublished`）不经提交流程，直接往 published 表补一条记录（主键 [当前标签页 url, 当前任务目标地址]，同行域名取输入框、空则回落会话 refDomain，同主键已有记录或目标地址为空则拒绝）；助手页底部「备注」按钮就是给 `lastPublish` 打标记（如「有审核」「失败」），**与当前标签页解耦**——提交后随时可改，并尽力同步 published 表的 comment 字段；「换一个」（`pickNextResource`）把当前标签页导航到资源库未发布过的下一条资源（ready 优先于 captcha，同档按命中时间新→旧）。步骤按钮看门狗在面板侧：`aiTimeoutMs * 3 + 30000` 未回包提示可重试。
 - **收集统计口径**：四项统计均为跨轮次累积口径——空闲时（`getSnapshot` 触发，3 秒去抖）从 IndexedDB 重新计算：已发现=backlinks 条数、已分析=analysis 条数、队列中=backlinks 里未分析的、博客评论资源=analysis 中 ready/captcha 条数（与资源库筛选一致）（见 `service-worker.js` 的 `refreshCollectStatsFromIdb`）；「开始收集/开始分析」也从同一基线起算，分析运行中每处理完一条即调 `syncStatsFromIdb` 从 IndexedDB 重新对账四项统计（不增量累加，显示值恒等于表口径）；收集模式下「队列中」随抓取新入档逐条 +1。
@@ -64,7 +65,7 @@ test/                        # Node 自带 node:test 单测（见下）
 无构建步骤。测试用 Node 自带 runner，零依赖：
 
 ```bash
-# 在仓库根目录运行全部测试（92 个用例）
+# 在仓库根目录运行全部测试（107 个用例）
 node --test test/*.test.mjs
 
 # 单个文件
@@ -77,8 +78,8 @@ node --test test/util.test.mjs
 
 - 测试在仓库根目录 `test/`，只测**纯函数与状态逻辑**，不模拟浏览器/DOM。
 - `test/stubs.mjs` 提供共享的内存版 IndexedDB 最小桩；个别测试文件内还有几行的 `chrome.storage` / `fetch` 桩（内存 Map / 假响应），只为让纯逻辑能跑，不是浏览器模拟。
-- 已有覆盖：util（CSV/URL/域名匹配/`parseDelimited`/`mapResourceRows` 清单导入映射/`classifySubmitResult` 提交结果判定）、xlsx（`unescapeXml`/`colIndex`/sharedStrings 与工作表 XML 解码 + 合成 ZIP 端到端读取）、storage（日志上限/save 合并写/旧版任务队列数据一次性清理）、openrouter（JSON 容错/分类归一化/Key 校验）、i18n（中英 key 对齐/插值）、config（「待联调项留空」契约/`SUBMIT_HINTS` 三类提示契约）、service-worker（IDB 口径统计刷新/快照资源派生/资源启停/快照 publish 助手页扩展字段/setAssistantTask）、collect（statsBaseline 四项统计与 IDB 存量同口径/跨框架分析结果合并）、templates（模板保存/同名覆盖/删除/名称校验）、publish（markPublished 写 published 含同行域名与 status/ensureAnalysisResource 资源库补录与跳过条件/addCurrentResource 手动补录的必填域名与去重）、两条迁移（chrome.storage backlinks → IDB；IDB v1→v2 resources 已发布记录 → published）。
-- 新增纯逻辑时应同步加测试到对应 `test/*.test.mjs`；涉及 DOM/浏览器 API 的逻辑不进单测。
+- 已有覆盖：util（CSV/URL/域名匹配/`parseDelimited`/`mapResourceRows` 清单导入映射/`classifySubmitResult` 提交结果判定）、xlsx（`unescapeXml`/`colIndex`/sharedStrings 与工作表 XML 解码 + 合成 ZIP 端到端读取）、storage（日志上限/save 合并写/旧版任务队列数据一次性清理）、openrouter（JSON 容错/分类归一化/Key 校验）、i18n（中英 key 对齐/插值）、config（「待联调项留空」契约/`SUBMIT_HINTS` 三类提示契约）、service-worker（IDB 口径统计刷新/快照资源派生/资源启停/快照 publish 助手页扩展字段/setAssistantTask）、collect（statsBaseline 四项统计与 IDB 存量同口径/跨框架分析结果合并）、templates（模板保存/同名覆盖/删除/名称校验）、publish（markPublished 写 published 含同行域名与 status/ensureAnalysisResource 资源库补录与跳过条件/addCurrentResource 手动补录的必填域名与去重）、迁移（chrome.storage backlinks → IDB；IDB v1→v2 resources 已发布记录 → published；IDB v3→v4 新增 seeds 保留旧表）。
+- collect 新增 profile 判定、跨框架作者链接合并、种子落库/去重/深度限制、资源库种子扫描排队和滚雪球接续；publish 新增批量候选筛选。新增纯逻辑时应同步加测试到对应 `test/*.test.mjs`；涉及 DOM/浏览器 API 的逻辑不进单测。
 
 ## 代码风格约定
 

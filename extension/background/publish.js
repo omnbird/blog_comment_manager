@@ -47,10 +47,24 @@ function langMatches(artLang, target) {
   return target === 'en' ? /(en|英)/.test(a) : /(中|zh|chinese)/.test(a);
 }
 
+/** 对当前目标网址筛未发布资源，供「换一个」与批量准备共用（纯函数，按 URL 去重）。 */
+export function selectPublishCandidates(analysis, published, targetUrl) {
+  if (!targetUrl) return [];
+  const done = new Set((published || []).filter((r) => r && r.targetUrl === targetUrl).map((r) => r.url));
+  const disabled = new Set((analysis || []).filter((r) => r && r.enabled === false).map((r) => r.url));
+  const seen = new Set();
+  return [...(analysis || [])]
+    .filter((r) => r && r.url && (r.status === 'ready' || r.status === 'captcha')
+      && !disabled.has(r.url) && !done.has(r.url))
+    .sort((a, b) => ((a.status === 'ready' ? 0 : 1) - (b.status === 'ready' ? 0 : 1))
+      || ((b.checkedAt || 0) - (a.checkedAt || 0)))
+    .filter((r) => !seen.has(r.url) && seen.add(r.url));
+}
+
 export class PublishAssistant {
   constructor(notify) {
     this.notify = notify;
-    // 正在执行中的助手页步骤：按钮不置灰可重复点击，靠这里忽略同一步骤的并发触发
+    // 正在执行中的助手页步骤：按「标签页+步骤」去重，避免其它窗口的并发步骤被误报成功
     this.stepBusy = new Set();
     // 插件主动导航时记下的「目标 URL → 同行域名」（立即发布/换一个）：bind 时优先用，
     // 页面跳转后 URL 变了也能对上来源；SW 回收会丢，此时靠 bind 里按 URL 查 analysis 兜底
@@ -292,13 +306,14 @@ export class PublishAssistant {
    * 操作对象 = 当前激活标签页；rt.uiStatus / rt.manual 更新后 notify，由面板从快照渲染
    * （uiStatus.key 走 i18n 翻译，动态错误文本用 uiStatus.text 直显）。
    */
-  async onStep(step) {
+  async onStep(step, expectedTabId = null) {
     if (!['summarize', 'detectForm', 'genComment', 'fill'].includes(step)) return { ok: false, error: '未知步骤' };
-    // 同一步骤正在执行时忽略重复触发（面板按钮不置灰，防并发在这里兜底）
-    if (this.stepBusy.has(step)) return { ok: true };
     const tab = await this.activeTab();
-    if (!tab) return { ok: false, error: '当前标签页不是可操作的网页' };
-    this.stepBusy.add(step);
+    if (!tab || (expectedTabId != null && tab.id !== expectedTabId))
+      return { ok: false, error: '当前标签页已切换，步骤已取消' };
+    const busyKey = `${tab.id}:${step}`;
+    if (this.stepBusy.has(busyKey)) return { ok: false, error: '该步骤正在执行，请等待完成' };
+    this.stepBusy.add(busyKey);
 
     try {
       const rt = await this.bind(tab);
@@ -325,16 +340,18 @@ export class PublishAssistant {
         if (d && d.ok && d.forms.length) {
           try {
             form = await detectForm({ formHtml: d.forms[0].html, pageUrl: url });
-            if (!form || !form.comment) throw new Error('未识别到评论文本框');
+            if (!form || (!form.comment && !form.url)) throw new Error('未识别到评论框或网址字段');
+            if (d.forms[0].kind === 'profile' && (!form.url || !form.submit)) throw new Error('资料页未识别到网址字段和提交按钮');
             addLog('ai', `表单识别成功${frameId ? '（在 iframe 中）' : ''}（留链方式：${form.linkMethod || 'website_field'}）`, 'success', url);
           } catch (e) {
             addLog('ai', `表单识别失败，使用默认选择器兜底：${e.message}`, 'warn', url);
-            form = defaultForm();
+            form = d.forms[0].kind === 'profile' ? null : defaultForm();
           }
         } else {
           addLog('publish', '页面上未找到评论表单，跳过表单识别（生成评论后可从助手页复制手动填写）', 'warn', url);
         }
-        rt.manual = { ...m, title: (d && d.title) || m.title, excerpt: (d && d.excerpt) || m.excerpt, form, frameId };
+        rt.manual = { ...m, title: (d && d.title) || m.title, excerpt: (d && d.excerpt) || m.excerpt,
+          form, formKind: (d && d.forms[0] && d.forms[0].kind) || 'blog_comment', frameId };
         // 滚动到识别出的表单并高亮（在表单所在框架执行），让人工确认 AI 的识别结果
         if (form) await this.frameCall(tab.id, frameId, 'markForm', form);
         rt.uiStatus = { key: form ? 'asstFormDone' : 'asstNoFormShort' };
@@ -380,9 +397,11 @@ export class PublishAssistant {
         rt.manual = { ...m, sumTitle: art.title, summary: art.summary, artLang: art.language, comment, translation, identity };
         rt.uiStatus = { key: 'asstCommentDone' };
       } else if (step === 'fill') {
-        if (!m.comment) throw new Error('请先生成评论，再执行「自动填写表单」');
+        // 评论与身份二选一即可填：个人主页类页面只需身份（昵称/邮箱/网址），没有评论框
+        if (!m.comment && !m.identity) throw new Error('请先生成评论（或身份），再执行「自动填写表单」');
         await begin('asstFilling');
         // 表单识别失败时用默认选择器兜底；仍填不进去可重试，或从助手页复制评论手动粘贴
+        if (m.formKind === 'profile' && (!m.form || !m.form.url)) throw new Error('资料页未识别到可编辑的网址字段，不能自动填表');
         const form = m.form || defaultForm();
         const f = await this.frameCall(tab.id, m.frameId || 0, 'fill',
           { form, comment: m.comment, identity: m.identity, mode: 'semi', resourceUrl: url });
@@ -401,7 +420,7 @@ export class PublishAssistant {
       await this.notify(['publishRuntime', 'logs']);
       return { ok: false, error: e.message };
     } finally {
-      this.stepBusy.delete(step);
+      this.stepBusy.delete(busyKey);
     }
   }
 
@@ -410,8 +429,10 @@ export class PublishAssistant {
    * domain = 面板「定位同行网站」输入框的同行域名（Submit 成功时写进 published 记录；
    * 当前页面不在资源库中时也照常落库，同行域名即取此输入框，空则回落会话 refDomain）。
    */
-  async onDecision(decision, domain) {
+  async onDecision(decision, domain, expectedTabId = null) {
     const tab = await this.activeTab();
+    if (expectedTabId != null && tab?.id !== expectedTabId)
+      return { ok: false, error: '当前标签页已切换，操作已取消' };
     const rt = getState().publishRuntime;
     // 守卫拒绝必须给出具体原因并记日志：此前静默 {ok:false}，面板只能显示笼统的「超时/无响应」
     if (!tab || !rt || rt.resourceUrl !== tab.url || rt.stage !== 'awaiting_review') {
@@ -624,9 +645,10 @@ export class PublishAssistant {
    * 对当前任务目标地址无记录；ready 优先于 captcha，同档按命中时间新→旧。
    */
   /** 资源库「立即发布」：当前激活标签页导航到指定资源，并记下该资源来自的同行域名（供 bind 使用） */
-  async navigateTo(url, refDomain) {
+  async navigateTo(url, refDomain, expectedTabId = null) {
     const tab = await this.activeTab();
-    if (!tab) return { ok: false, error: '当前标签页不可导航' };
+    if (!tab || (expectedTabId != null && tab.id !== expectedTabId))
+      return { ok: false, error: '当前标签页已切换，导航已取消' };
     this.pendingRef = { url, domain: refDomain || '' };
     await chrome.tabs.update(tab.id, { url });
     addLog('publish', '立即发布：已在当前标签页打开资源', 'info', url);
@@ -634,21 +656,21 @@ export class PublishAssistant {
     return { ok: true, url };
   }
 
+  /** 批量准备清单：只读 IDB，不自动提交；明确任务目标后才允许排队。 */
+  async batchCandidates() {
+    const target = this.taskConfig().targetUrl;
+    if (!/^https?:\/\//i.test(target)) return { ok: false, error: '请先在「当前任务」填写有效的目标网址' };
+    const [analysis, published] = await Promise.all([idbGetAll('analysis'), idbGetAll('published')]);
+    return { ok: true, resources: selectPublishCandidates(analysis, published, target)
+      .map((r) => ({ url: r.url, targetDomain: r.targetDomain || '', type: r.type || 'blog_comment' })) };
+  }
+
   async pickNext() {
     const tab = await this.activeTab();
     if (!tab) return { ok: false, error: '当前标签页不可导航' };
-    const [analysis, published] = await Promise.all([
-      idbGetAll('analysis').catch(() => []),
-      idbGetAll('published').catch(() => []),
-    ]);
-    const target = this.taskConfig().targetUrl;
-    const pubUrls = new Set(published.filter((r) => r && r.targetUrl === target).map((r) => r.url));
-    const seen = new Set();
-    const candidates = analysis
-      .filter((r) => r && r.url && (r.status === 'ready' || r.status === 'captcha')
-        && r.enabled !== false && !pubUrls.has(r.url) && r.url !== tab.url)
-      .filter((r) => !seen.has(r.url) && seen.add(r.url))
-      .sort((a, b) => ((a.status === 'ready' ? 0 : 1) - (b.status === 'ready' ? 0 : 1)) || ((b.checkedAt || 0) - (a.checkedAt || 0)));
+    const batch = await this.batchCandidates();
+    if (!batch.ok) return batch;
+    const candidates = batch.resources.filter((r) => r.url !== tab.url);
     if (!candidates.length) return { ok: false, error: '资源库中没有未发布过的资源了' };
     const url = candidates[0].url;
     this.pendingRef = { url, domain: candidates[0].targetDomain || '' };

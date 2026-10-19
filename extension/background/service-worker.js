@@ -4,7 +4,7 @@
 import {
   load, getState, save, clearAll, addLog, domainOf,
 } from '../lib/storage.js';
-import { backlinksCsv } from '../lib/util.js';
+import { backlinksCsv, sleep } from '../lib/util.js';
 import { idbGet, idbGetDomain, idbGetAll, idbPut, idbPutAll, idbDelete } from '../lib/idb.js';
 import { CollectController } from './collect.js';
 import { PublishAssistant } from './publish.js';
@@ -44,9 +44,10 @@ async function snapshot() {
   const st = getState();
   // 可用资源 = analysis 表命中结论的记录（不经内存态）；同一 url 可能被多个目标域名收集到，按 url 去重合并：
   // 任一记录停用即停用，对当前任务目标地址发布过即标 published
-  const [analysis, published] = await Promise.all([
+  const [analysis, published, seeds] = await Promise.all([
     idbGetAll('analysis').catch(() => []),
     idbGetAll('published').catch(() => []),
+    idbGetAll('seeds').catch(() => []),
   ]);
   const publishedUrls = publishedUrlSet(published, st);
   const hits = analysis
@@ -59,6 +60,7 @@ async function snapshot() {
       byUrl.set(r.url, {
         url: r.url,
         domain: domainOf(r.url),
+        type: r.type === 'profile' ? 'profile' : 'blog_comment',
         status: r.status,
         enabled: r.enabled !== false, // 旧数据无该字段，默认启用
         published: publishedUrls.has(r.url),
@@ -81,7 +83,9 @@ async function snapshot() {
       analyzed: st.collectState.analyzed,
       matched: st.collectState.matched,
       queued: st.collectState.queued,
-      seeds: st.collectState.seeds.length,
+      seeds: seeds.length,
+      domainQueue: (st.collectState.domainQueue || []).length,
+      snowball: st.collectState.snowball || { enabled: false, currentDepth: 0, maxDepth: 2 },
     },
     // 助手页顶部「当前任务」配置（目标地址/网站介绍/主关键词）
     assistantTask: { ...st.assistantTask },
@@ -140,7 +144,8 @@ function ensureAlarm(on) {
 }
 
 function isIdle() {
-  return getState().collectState.status === 'idle';
+  const cs = getState().collectState;
+  return cs.status === 'idle' && !cs.snowball?.enabled;
 }
 
 /**
@@ -220,7 +225,7 @@ async function handleMessage(msg, sender) {
       return { ok: true, snapshot: await snapshot() };
 
     case 'startCollect':
-      await collect.start(msg.domain, msg.provider);
+      await collect.start(msg.domain, msg.provider, { snowball: msg.snowball, maxDepth: msg.maxDepth });
       ensureAlarm(true);
       return { ok: true, snapshot: await snapshot() };
 
@@ -233,6 +238,17 @@ async function handleMessage(msg, sender) {
       await collect.startAnalysis();
       ensureAlarm(true);
       return { ok: true, snapshot: await snapshot() };
+
+    case 'scanLibrarySeeds':
+      await collect.startSeedScan();
+      ensureAlarm(true);
+      return { ok: true, snapshot: await snapshot() };
+
+    case 'getSeeds': {
+      const rows = await idbGetAll('seeds');
+      rows.sort((a, b) => (b.seenAt || 0) - (a.seenAt || 0));
+      return { ok: true, seeds: rows.slice(0, 30) };
+    }
 
     // ---- 助手页「当前任务」配置（生成的评论内嵌链接吃这里的 targetUrl/siteIntro/mainKeyword）----
     case 'setAssistantTask': {
@@ -391,7 +407,11 @@ async function handleMessage(msg, sender) {
       return { ok: true, templates };
     }
 
-    case 'clearData': {      await collect.stop().catch(() => {});
+    case 'clearData': {
+      await collect.stop();
+      // 不能在正分析的页面还会写 IDB 时清空，否则旧任务会把删除的数据写回来
+      for (let i = 0; i < 180 && (collect.busy || collect.scraping || collect.opening); i++) await sleep(250);
+      if (collect.busy || collect.scraping || collect.opening) return { ok: false, error: '收集任务仍在停止，请稍后重试清空' };
       await clearAll();
       ensureAlarm(false);
       broadcast();
@@ -460,7 +480,7 @@ async function handleMessage(msg, sender) {
     case 'pub:decision': {
       // 助手页 Submit / Skip：操作对象 = 当前激活标签页（须与 publishRuntime 绑定页面一致）；
       // domain = 面板「定位同行网站」输入框的同行域名，Submit 成功时随 published 记录落库
-      return await publish.onDecision(msg.decision, msg.domain);
+      return await publish.onDecision(msg.decision, msg.domain, msg.expectedTabId);
     }
 
     case 'pub:markInvalid': {
@@ -487,18 +507,22 @@ async function handleMessage(msg, sender) {
 
     case 'pub:step': {
       // 助手页的步骤按钮：获取标题与摘要 / 识别表单 / 生成评论 / 填写表单（对当前激活标签页）
-      return await publish.onStep(msg.step);
+      return await publish.onStep(msg.step, msg.expectedTabId);
     }
 
     case 'pub:navigate': {
       // 资源库「立即发布」：当前激活标签页导航到该资源（同行域名随消息带上，bind 时优先使用）
-      return await publish.navigateTo(msg.url, msg.refDomain);
+      return await publish.navigateTo(msg.url, msg.refDomain, msg.expectedTabId);
     }
 
     case 'pickNextResource': {
       // 助手页「换一个」：当前激活标签页导航到资源库中未发布过的下一条资源
       return await publish.pickNext();
     }
+
+    case 'getBatchQueue':
+      // 批量仅准备一条后等人工 Submit/Skip；这里仅读取候选清单，不提交任何评论
+      return await publish.batchCandidates();
 
     default:
       return { ok: false, error: `未知消息类型: ${msg.type}` };
@@ -519,9 +543,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     await load();
     ensureControllers();
     const st = getState();
-    if (st.collectState.status === 'running') collect.resume();
+    if (st.collectState.status === 'running' || (st.collectState.status === 'idle' && st.collectState.snowball?.enabled)) collect.resume();
     // SW 在停止途中被回收时状态会卡在 stopping：此处无循环在跑（新实例），直接落地为 idle
-    if (st.collectState.status === 'stopping' && !collect.busy && !collect.scraping) {
+    if (st.collectState.status === 'stopping' && !collect.busy && !collect.scraping && !collect.opening) {
       collect.finish('stopCollect');
     }
     if (isIdle()) ensureAlarm(false);
@@ -534,8 +558,8 @@ chrome.runtime.onInstalled.addListener(() => {
     ensureControllers();
     await refreshCollectStatsFromIdb();
     const st = getState();
-    // 断点续跑：安装/更新时如果状态是 running，恢复队列处理
-    if (st.collectState.status === 'running') collect.resume();
+    // 断点续跑：running 队列与滚雪球 idle 过渡态都可恢复
+    if (!isIdle()) { ensureAlarm(true); collect.resume(); }
   })().catch(console.error);
 });
 
@@ -545,7 +569,7 @@ chrome.runtime.onStartup.addListener(() => {
     ensureControllers();
     await refreshCollectStatsFromIdb();
     const st = getState();
-    if (st.collectState.status === 'running') collect.resume();
+    if (!isIdle()) { ensureAlarm(true); collect.resume(); }
   })().catch(console.error);
 });
 

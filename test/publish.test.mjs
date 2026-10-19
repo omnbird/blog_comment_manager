@@ -31,15 +31,44 @@ globalThis.chrome = {
   },
 };
 
-let PublishAssistant, idbGet, idbGetAll, idbPutAll, getState;
+let PublishAssistant, selectPublishCandidates, idbGet, idbGetAll, idbPutAll, getState;
 
 before(async () => {
-  ({ PublishAssistant } = await import('../extension/background/publish.js'));
+  ({ PublishAssistant, selectPublishCandidates } = await import('../extension/background/publish.js'));
   ({ idbGet, idbGetAll, idbPutAll } = await import('../extension/lib/idb.js'));
   ({ getState } = await import('../extension/lib/storage.js'));
 });
 
 const assistant = () => new PublishAssistant(async () => {});
+
+test('批量候选：按当前目标去重、只取启用且未发布资源、ready 优先', () => {
+  const a = [
+    { url: 'https://a.com/x', targetDomain: 'a.com', status: 'captcha', checkedAt: 30 },
+    { url: 'https://b.com/x', targetDomain: 'b.com', status: 'ready', checkedAt: 1 },
+    { url: 'https://b.com/x', targetDomain: 'c.com', status: 'ready', checkedAt: 5 },
+    { url: 'https://c.com/x', status: 'ready', enabled: false },
+    { url: 'https://d.com/x', status: 'no_form' },
+  ];
+  const pub = [{ url: 'https://b.com/x', targetUrl: 'https://mine.com' }];
+  const originalOrder = a.map((r) => r.url);
+  assert.deepEqual(selectPublishCandidates(a, pub, 'https://mine.com').map((r) => r.url), ['https://a.com/x']);
+  assert.deepEqual(a.map((r) => r.url), originalOrder); // 纯筛选不能改 IDB 返回数组顺序
+  assert.deepEqual(selectPublishCandidates(a, pub, 'https://another.com').map((r) => r.url),
+    ['https://b.com/x', 'https://a.com/x']);
+  assert.deepEqual(selectPublishCandidates(a, pub, ''), []);
+});
+
+test('批量候选：同一 URL 任一归档停用则全停用，重复归档取 ready 优先', () => {
+  const a = [
+    { url: 'https://dup.com/x', targetDomain: 'z.com', status: 'captcha', checkedAt: 5 },
+    { url: 'https://dup.com/x', targetDomain: 'a.com', status: 'ready', checkedAt: 1 },
+    { url: 'https://off.com/x', targetDomain: 'a.com', status: 'ready' },
+    { url: 'https://off.com/x', targetDomain: 'z.com', status: 'ready', enabled: false },
+  ];
+  const out = selectPublishCandidates(a, [], 'https://mine.com');
+  assert.deepEqual(out.map((r) => r.url), ['https://dup.com/x']);
+  assert.equal(out[0].status, 'ready');
+});
 
 test('markPublished：写入 published 记录（含 targetDomain 同行域名）', async () => {
   const a = assistant();

@@ -13,6 +13,11 @@
 | `service-worker.test.mjs` | getSnapshot 时按 IndexedDB 口径刷新收集统计（已发现/已分析/队列中/命中），运行中不刷新，targetDomain 丢失时从 IDB 恢复；快照 resources 由 analysis 命中记录派生（enabled/published 标记）；资源库读 analysis 表与启停开关；快照 publish 助手页字段与 setAssistantTask「当前任务」配置（内存版 chrome.* + IndexedDB 桩） |
 | `migrate-backlinks.test.mjs` | 旧版 chrome.storage backlinks 一次性迁移到 IndexedDB（补齐缺失的 targetDomain、移除原字段）、save 不再写 backlinks |
 | `migrate-published.test.mjs` | IndexedDB v1→v2：旧 resources 表已发布记录迁入 published 表后删表，未发布记录不迁移 |
+| `idb-v4.test.mjs` | IndexedDB v3→v4：新增 seeds 表，同时保留原分析记录 |
+| `collect.test.mjs` | 分析统计口径、跨框架资料页判定、种子去重/深度限制/断点续跑 |
+| `publish.test.mjs` | 资源补录、手动标注已发布、批量未发布候选筛选 |
+| `templates.test.mjs` | 模板保存/覆盖/删除和名称校验 |
+| `xlsx.test.mjs` | 零依赖 XLSX 解析与合成文件读入 |
 | `stubs.mjs` | 共享的内存版 IndexedDB 最小桩（put/get/getAll 范围/delete/clear/建删 store，复合主键） |
 
 ## 运行

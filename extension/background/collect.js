@@ -4,13 +4,12 @@
  * 2. 直接从页面表格 DOM 抓取外链行（a[data-test-source-url]），只保留带「博客」标签的来源
  * 3. 抓完一页随机等 3-9s → 点击页面上的「下一页」按钮 → 等表格刷新 → 依次抓完全部页
  * 4. 「开始分析」单独触发：数据集逐条访问 → 分析器采集 → 规则判定（登录/表单/验证码）→ 命中入库
- * 5. ⬜ 未实现：评论区提取评论者网站作为滚雪球种子（analyzer 已采集 commentHtml，
- *    但 analyzeOne 未接线；零件见 lib/util.js 的 extractCommenterSites，详见 NOTES）
+ * 5. 分析页的评论者链接入 IDB seeds；用户开启滚雪球时，按深度限制依次收集/分析种子域名。
  */
 import { getState, save, addLog } from '../lib/storage.js';
 import { PROVIDERS, ANALYZE_SELECTORS, LOGIN_HINTS, LIMITS } from '../lib/config.js';
-import { idbPutAll, idbPut, idbGet, idbGetDomain } from '../lib/idb.js';
-import { waitTabComplete, sleep, hostMatches } from '../lib/util.js';
+import { idbPutAll, idbPut, idbGet, idbGetDomain, idbGetAll } from '../lib/idb.js';
+import { waitTabComplete, sleep, hostMatches, extractCommenterSites } from '../lib/util.js';
 
 /**
  * 合并跨框架的分析结果（评论表单可能在 iframe 里，如 Disqus）。
@@ -26,7 +25,7 @@ export function mergeAnalyzeResults(frames) {
     return { data: null, frameId: 0, error: (failed && failed.result.error) || '' };
   }
   const main = valid.find((f) => f.frameId === 0) || valid[0];
-  const formFrame = valid.find((f) => f.result.hasForm) || null;
+  const formFrame = valid.find((f) => f.result.hasForm) || valid.find((f) => f.result.hasProfileForm) || null;
   const host = formFrame || main;
   const data = {
     ...main.result,
@@ -36,9 +35,35 @@ export function mergeAnalyzeResults(frames) {
     url: main.result.url,
     loginRequired: valid.some((f) => f.result.loginRequired),
     hasForm: valid.some((f) => f.result.hasForm),
+    hasProfileForm: valid.some((f) => f.result.hasProfileForm),
     hasCaptcha: valid.some((f) => f.result.hasCaptcha),
+    commenterLinks: valid.flatMap((f) => f.result.commenterLinks || []).slice(0, 200),
+    commentHtml: valid.map((f) => f.result.commentHtml || '').filter(Boolean).join('\n').slice(0, 60000),
   };
   return { data, frameId: formFrame ? formFrame.frameId || 0 : main.frameId || 0 };
+}
+
+/**
+ * 规则判定分析结论（不经 AI）：要登录 → login；有评论表单 → blog_comment；
+ * 只有带网址字段的资料表单 → profile；都没有 → no_form。命中时按验证码给 captcha。
+ * 纯函数，便于单测。
+ */
+export function decideAnalysis(data) {
+  if (!data || !data.ok) return { status: 'invalid', type: '', reason: '分析器无返回（页面可能被反爬拦截）' };
+  if (data.loginRequired) return { status: 'login', type: '', reason: '页面要求登录后才能评论' };
+  if (data.hasForm) {
+    return {
+      status: data.hasCaptcha ? 'captcha' : 'ready', type: 'blog_comment',
+      reason: data.hasCaptcha ? '命中，有验证码' : '命中，可发布',
+    };
+  }
+  if (data.hasProfileForm) {
+    return {
+      status: data.hasCaptcha ? 'captcha' : 'ready', type: 'profile',
+      reason: data.hasCaptcha ? '命中资料页，有验证码' : '命中资料页，可在网址字段留链',
+    };
+  }
+  return { status: 'no_form', type: '', reason: '未找到评论表单或网址字段' };
 }
 
 export class CollectController {
@@ -46,6 +71,7 @@ export class CollectController {
     this.notify = notify; // async (keys) => save + broadcast
     this.busy = false;    // 分析循环是否在跑（仅内存态，SW 重启后由 alarm resume）
     this.scraping = false;// 抓页循环是否在跑
+    this.opening = false; // SW 恰在打开数据源页时回收，恢复阶段防重复打开
     this.providerDone = false;
     this.roundBase = null; // 本轮分析起始的累积基线（仅用于结束日志里的本轮增量）
   }
@@ -84,53 +110,71 @@ export class CollectController {
     return getState().collectState;
   }
 
-  async start(domain, provider) {
+  async start(domain, provider, opts = {}) {
     const cs = this.cs;
-    if (cs.status === 'running') throw new Error('收集/分析进行中');
-    domain = (domain || '').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-    if (!domain) throw new Error('请输入目标域名');
+    if (cs.status !== 'idle') throw new Error('收集/分析进行中');
+    domain = (domain || '').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/^www\./, '').toLowerCase();
+    if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) throw new Error('请输入有效的目标域名');
+    const previous = cs.snowball || {};
+    const continued = opts.continueSnowball === true;
+    const enabled = continued ? !!previous.enabled : opts.snowball === true;
+    const maxDepth = continued ? previous.maxDepth : Math.min(3, Math.max(1, Number(opts.maxDepth) || 2));
+    const snowball = continued
+      ? { ...previous, currentDepth: opts.depth, visited: [...(previous.visited || []), domain] }
+      : { enabled, maxDepth, currentDepth: 0, rootDomain: domain, visited: [domain] };
+    const domainQueue = continued ? (cs.domainQueue || []) : [];
     Object.assign(cs, {
       status: 'running',
-      mode: 'collect', // collect=只抓外链数据 / analyze=逐条访问+AI 分析
+      mode: 'collect', // collect=只抓外链数据 / analyze=逐条访问+规则判定
       targetDomain: domain,
       provider: provider in PROVIDERS ? provider : 'semrush',
       phase: 'phaseOpening',
       discovered: 0, analyzed: 0, matched: 0, queued: 0,
-      queue: [], seeds: [], seen: [],
-      providerTabId: null, analyzeTabId: null,
+      queue: [], seen: [], domainQueue, snowball, pendingDomain: null,
+      providerTabId: continued ? cs.providerTabId : null, analyzeTabId: null,
       startedAt: Date.now(),
     });
     // 四项统计均为跨轮次累积口径：从 IndexedDB 存量基线起算（与空闲时统计刷新一致，本轮不清零）
-    const base = await this.statsBaseline(cs.targetDomain);
+    let base;
+    try { base = await this.statsBaseline(cs.targetDomain); }
+    catch (e) {
+      cs.status = 'idle';
+      cs.phase = 'collectFailed';
+      if (cs.snowball) cs.snowball.enabled = false;
+      await this.notify(['collectState']);
+      throw e;
+    }
     cs.seen = base.links.map((r) => r.url); // seen 据此去重，重复抓取不重复计数
     cs.discovered = base.discovered;
     cs.analyzed = base.analyzed;
     cs.matched = base.matched;
     cs.queued = base.queued;
     this.providerDone = false;
-    addLog('collect', `开始收集：${PROVIDERS[cs.provider].label} / ${domain}（从页面抓取，仅保留「博客」外链）`, 'info');
+    addLog('collect', `开始收集：${PROVIDERS[cs.provider].label} / ${domain}（从页面抓取，仅保留「博客」外链${enabled ? `；滚雪球深度 ${snowball.currentDepth}/${maxDepth}` : ''}）`, 'info');
     await this.notify(['collectState', 'logs']);
 
+    this.opening = true;
     try {
       await this.ensureProviderTab();
+      if (cs.status !== 'running') {
+        if (cs.status === 'stopping') await this.finish('stopCollect');
+        return;
+      }
       cs.phase = 'phaseCapturing';
       await this.notify(['collectState']);
     } catch (e) {
       cs.status = 'idle';
-      cs.phase = '';
+      cs.phase = 'collectFailed';
+      cs.pendingDomain = null;
+      if (cs.snowball) cs.snowball.enabled = false;
       addLog('collect', `启动失败：${e.message}`, 'error');
       await this.notify(['collectState', 'logs']);
       throw e;
-    }
-    // 抓页主循环（异步，不阻塞 start 返回）
+    } finally { this.opening = false; }
+    // 抓页主循环（异步，不阻塞 start 返回)
     this.scrapeAllPages().catch((e) => {
-      const cs2 = this.cs;
-      if (cs2.status === 'running' && cs2.mode === 'collect') {
-        cs2.status = 'idle';
-        cs2.phase = '';
-        addLog('collect', `抓取失败：${e.message}`, 'error');
-        this.notify(['collectState', 'logs']).catch(() => {});
-      }
+      addLog('collect', `抓取失败：${e.message}`, 'error');
+      this.notify(['logs']).catch(() => {});
     });
   }
 
@@ -210,6 +254,7 @@ export class CollectController {
   async scrapeAllPages() {
     const cs = this.cs;
     this.scraping = true;
+    let completed = false;
     try {
       const tabId = cs.providerTabId;
       const ready = await this.waitForRows(tabId, LIMITS.navTimeoutMs);
@@ -221,13 +266,13 @@ export class CollectController {
       while (true) {
         if (cs.status !== 'running' || cs.mode !== 'collect') return;
         const rows = await this.scrapePageRows(tabId);
-        const kept = this.onScrapedRows(rows, page);
+        const kept = await this.onScrapedRows(rows, page);
         addLog('collect', `第 ${page} 页：抓到 ${rows.length} 行，保留「博客」外链 ${kept} 条（累计 ${cs.discovered}）`, 'info');
         await this.notify(['collectState', 'logs']);
 
         const next = await this.nextBtnState(tabId);
-        if (!next.found) { addLog('collect', '页面上没有「下一页」按钮，抓取完成', 'info'); return; }
-        if (next.disabled) { addLog('collect', '已是最后一页，抓取完成', 'info'); return; }
+        if (!next.found) { addLog('collect', '页面上没有「下一页」按钮，抓取完成', 'info'); completed = true; return; }
+        if (next.disabled) { addLog('collect', '已是最后一页，抓取完成', 'info'); completed = true; return; }
 
         // 抓完一页随机等 pageDelayMin~Max 秒再翻页（收集 Tab 可配置）
         const { pageDelayMinMs, pageDelayMaxMs } = this.pageDelay();
@@ -256,7 +301,7 @@ export class CollectController {
       if (cs2.status === 'stopping') {
         if (!this.busy) this.finish('stopCollect');
       } else if (cs2.status === 'running' && cs2.mode === 'collect') {
-        this.finish('collectDone');
+        void this.finish(completed ? 'collectDone' : 'collectFailed');
       }
     }
   }
@@ -330,7 +375,7 @@ export class CollectController {
   }
 
   /** 入库：去重 + 目标站/数据源/静态资源排除 + 只保留「博客」标签行 + 页面 AS 下限筛选；唯一持久层为 IndexedDB */
-  onScrapedRows(rows, page) {
+  async onScrapedRows(rows, page) {
     const cs = this.cs;
     const prov = PROVIDERS[cs.provider];
     const seen = new Set(cs.seen);
@@ -380,10 +425,8 @@ export class CollectController {
     cs.discovered = cs.seen.length;
     cs.queued += kept; // 新入档的外链尚未分析，队列中同步增长（口径：backlinks − analysis）
     if (lowAs > 0) addLog('collect', `第 ${page} 页有 ${lowAs} 条页面 AS 低于 ${minAs} 被过滤`, 'info');
-    if (idbRows.length) {
-      idbPutAll('backlinks', idbRows).catch((e) =>
-        addLog('collect', `IndexedDB 写入失败：${e.message}`, 'warn'));
-    }
+    // 必须等当前页 IDB 落库完成，自动进入分析时才不会漏掉最后一页
+    if (idbRows.length) await idbPutAll('backlinks', idbRows);
     return kept;
   }
 
@@ -446,14 +489,84 @@ export class CollectController {
     return false;
   }
 
+  // ---------------- 评论区种子：提取 → IDB 去重 → 可选加入域名队列 ----------------
+
+  /** 一条页面最多取 50 个评论者站点；仅在明确开启滚雪球时入自动队列。 */
+  async captureSeeds(url, data, targetDomain = '', depth = 1) {
+    let pageHost;
+    try { pageHost = new URL(url).hostname; } catch { return 0; }
+    const source = data.commenterLinks?.length ? data.commenterLinks : data.commentHtml;
+    const sites = extractCommenterSites(source, pageHost)
+      .filter((d) => !hostMatches(d, targetDomain) && !PROVIDERS[this.cs.provider]?.excludeHosts?.some((h) => hostMatches(d, h)));
+    let added = 0;
+    for (const domain of sites) {
+      const old = await idbGet('seeds', domain);
+      if (!old) {
+        await idbPut('seeds', { domain, fromUrl: url, targetDomain, depth, seenAt: Date.now(), collectedAt: null });
+        added++;
+      }
+      const cs = this.cs;
+      const sb = cs.snowball || {};
+      if (sb.enabled && !old?.collectedAt && depth <= sb.maxDepth && !sb.visited?.includes(domain)
+        && !cs.domainQueue.some((r) => r.domain === domain)
+        && sb.visited.length + cs.domainQueue.length < LIMITS.maxSnowballDomains) {
+        cs.domainQueue.push({ domain, depth });
+      }
+    }
+    if (added) addLog('collect', `评论区新发现 ${added} 个站长域名（当前待查 ${this.cs.domainQueue.length}）`, 'info', url);
+    return added;
+  }
+
+  /** 从已导入/已分析的博客资源补挖种子，不改原分析结论；只访问未扫描过的页面。 */
+  async startSeedScan() {
+    const cs = this.cs;
+    if (cs.status !== 'idle') throw new Error('收集/分析进行中');
+    const rows = await idbGetAll('analysis');
+    const seen = new Set();
+    const pending = rows.filter((r) => r && r.url && (r.status === 'ready' || r.status === 'captcha')
+      && r.type !== 'profile' && r.enabled !== false && !r.seedScanAt && !seen.has(r.url) && seen.add(r.url))
+      .slice(0, LIMITS.maxSeedScan);
+    if (!pending.length) throw new Error('没有未扫描过的博客评论资源');
+    if (cs.snowball) cs.snowball.enabled = false; // 扫描只是发现，不自动开启新域名收集
+    Object.assign(cs, { status: 'running', mode: 'seeds', phase: 'phaseSeedScanning',
+      queue: pending.map((r) => ({ url: r.url, targetDomain: r.targetDomain })),
+      analyzeTabId: null, queued: pending.length });
+    addLog('collect', `开始从资源库提取种子：待扫描 ${pending.length} 页（仅提取链接，不修改分析结论）`, 'info');
+    await this.notify(['collectState', 'logs']);
+    void this.loop();
+  }
+
+  async scanSeedsOne(url, targetDomain) {
+    const tabId = await this.ensureAnalyzeTab();
+    try {
+      await chrome.tabs.update(tabId, { url });
+      if (!await waitTabComplete(tabId, LIMITS.navTimeoutMs)) throw new Error('页面加载超时');
+      await sleep(LIMITS.pageSettleMs);
+      await this.injectAnalyzer(tabId);
+      const cfg = { func: (c) => window.__BCM_ANALYZE__ && window.__BCM_ANALYZE__(c),
+        args: [{ selectors: ANALYZE_SELECTORS, loginHints: LOGIN_HINTS }] };
+      let frames;
+      try { frames = await chrome.scripting.executeScript({ ...cfg, target: { tabId, allFrames: true } }); }
+      catch { frames = await chrome.scripting.executeScript({ ...cfg, target: { tabId } }); }
+      const { data } = mergeAnalyzeResults(frames);
+      if (!data) throw new Error('分析器无返回');
+      await this.captureSeeds(url, data, targetDomain, 1);
+      const old = await idbGet('analysis', [targetDomain, url]);
+      if (old) await idbPut('analysis', { ...old, seedScanAt: Date.now() });
+    } catch (e) {
+      addLog('collect', `种子扫描失败：${e.message}`, 'warn', url);
+    }
+  }
+
   // ---------------- 分析（「开始分析」单独触发） ----------------
 
   /** 「开始分析」：对收集数据集里的外链逐条访问 + 规则判定（与收集相互独立、先后执行） */
-  async startAnalysis() {
+  async startAnalysis({ snowballOnly = false } = {}) {
     const cs = this.cs;
-    if (cs.status === 'running') throw new Error('收集/分析进行中');
+    if (cs.status !== 'idle') throw new Error('收集/分析进行中');
     // 数据只以 IndexedDB 为准（按目标域名累积，跨收集轮次）；统计也从同一基线起算，本轮不清零
     const base = await this.statsBaseline(cs.targetDomain);
+    if (snowballOnly && !cs.snowball?.enabled) return; // 收集→分析过渡中用户点了停止
     if (!base.links.length) throw new Error('收集数据集为空：请先「开始收集」抓取外链数据');
     // 去重：已分析过的 URL（无论结论）不再重复分析
     const analyzedUrls = new Set(base.rows.map((r) => r.url));
@@ -485,30 +598,34 @@ export class CollectController {
         const cs = this.cs;
         if (cs.status !== 'running') break;
         if (!cs.queue.length) {
-          if (cs.mode === 'analyze') { this.finish('analysisDone'); break; }
+          if (cs.mode === 'seeds') { void this.finish('seedScanDone'); break; }
+          if (cs.mode === 'analyze') { void this.finish('analysisDone'); break; }
           if (this.providerDone) { this.finish('collectDone'); break; }
           await sleep(1500); // 等待队列
           continue;
         }
-        cs.phase = 'phaseAnalyzing';
-        const url = cs.queue.shift();
+        cs.phase = cs.mode === 'seeds' ? 'phaseSeedScanning' : 'phaseAnalyzing';
+        const item = cs.queue.shift();
         cs.queued = cs.queue.length;
         await this.notify(['collectState']);
         try {
-          await this.analyzeOne(url);
+          if (cs.mode === 'seeds') await this.scanSeedsOne(item.url, item.targetDomain);
+          else await this.analyzeOne(item);
         } catch (e) {
-          addLog('collect', `分析失败：${e.message}`, 'error', url);
+          addLog('collect', `分析失败：${e.message}`, 'error', cs.mode === 'seeds' ? item.url : item);
         }
-        // 每处理完一条从 IndexedDB 重新对账四项统计：显示值恒等于表口径，
-        // 不依赖增量计数（IDB 写失败/异常路径/SW 回收都不会造成漂移）
-        await this.syncStatsFromIdb();
+        // 种子扫描的队列不是 backlinks 未分析数，不用常规 IDB 统计覆盖它
+        if (cs.mode !== 'seeds') await this.syncStatsFromIdb();
         await this.notify(['collectState', 'logs']);
-        await sleep(getState().settings.analyzeDelayMs);
+        if (cs.mode === 'seeds') {
+          const { pageDelayMinMs, pageDelayMaxMs } = this.pageDelay();
+          await sleep(pageDelayMinMs + Math.random() * (pageDelayMaxMs - pageDelayMinMs));
+        } else await sleep(getState().settings.analyzeDelayMs);
       }
     } finally {
       this.busy = false;
       // 用户点了停止：当前条处理完后在这里落地为 idle
-      if (this.cs.status === 'stopping') this.finish('stopCollect');
+      if (this.cs.status === 'stopping') void this.finish('stopCollect');
     }
   }
 
@@ -545,23 +662,25 @@ export class CollectController {
       }
       const { data, frameId, error } = mergeAnalyzeResults(frames);
       if (!data) throw new Error(error || '分析器无返回（页面可能被反爬拦截）');
+      // 先提取评论者网址：即使页面只允许登录评论，已有评论区仍可能给出种子
+      await this.captureSeeds(url, data, cs.targetDomain, (cs.snowball?.currentDepth || 0) + 1)
+        .catch((e) => addLog('collect', `评论区种子落库失败：${e.message}`, 'warn', url));
 
-      // 规则判定：要登录 → 跳过；无评论表单 → 不入库；有表单 → 命中（有验证码标记状态）
-      // 可用资源 = analysis 表里命中结论的记录，不再单独写 resources 表
-      if (data.loginRequired) {
-        await this.recordAnalysis(cs.targetDomain, url, 'login', '页面要求登录后才能评论');
+      // 规则判定：要登录 → 跳过；无评论表单也无资料页网址字段 → 不入库；命中则按类型入库
+      const verdict = decideAnalysis(data);
+      await this.recordAnalysis(cs.targetDomain, url, verdict.status, verdict.reason,
+        verdict.type ? frameId : 0, verdict.type);
+      if (verdict.status === 'login') {
         addLog('collect', '页面要求登录后才能评论，跳过', 'info', url);
         return;
       }
-      if (!data.hasForm) {
-        await this.recordAnalysis(cs.targetDomain, url, 'no_form', '未找到评论表单');
-        addLog('collect', '未找到评论表单，不匹配', 'info', url);
+      if (verdict.status === 'no_form') {
+        addLog('collect', '未找到评论表单或网址字段，不匹配', 'info', url);
         return;
       }
       // matched 不在运行中增量累加：由 loop 每条的 syncStatsFromIdb 对账得出
-      await this.recordAnalysis(cs.targetDomain, url, data.hasCaptcha ? 'captcha' : 'ready',
-        data.hasCaptcha ? '命中，有验证码' : '命中，可发布', frameId);
-      addLog('collect', `命中博客评论资源（评论表单=有${data.hasCaptcha ? '，验证码=有' : ''}）`, 'success', url);
+      const label = verdict.type === 'profile' ? '个人主页' : '博客评论';
+      addLog('collect', `命中${label}资源（评论表单=${data.hasForm ? '有' : '无'}${data.hasCaptcha ? '，验证码=有' : ''}）`, 'success', url);
     } catch (e) {
       // 任何异常：中断当前页加载，按无效资源记录原因，再抛给外层计入「已分析」
       await chrome.tabs.update(tabId, { url: 'about:blank' }).catch(() => {});
@@ -579,13 +698,14 @@ export class CollectController {
     }
   }
 
-  /** 分析结论写入 IndexedDB（失败只告警，不影响主流程）；保留已有记录的 enabled 启停标记；frameId 仅命中表单时记录 */
-  async recordAnalysis(domain, url, status, reason, frameId = 0) {
+  /** 分析结论写入 IndexedDB（失败只告警，不影响主流程）；保留已有记录的 enabled 启停标记；frameId/type 仅在命中时记录 */
+  async recordAnalysis(domain, url, status, reason, frameId = 0, type = '') {
     try {
       const old = await idbGet('analysis', [domain, url]).catch(() => null);
       await idbPut('analysis', {
         ...(old || {}), targetDomain: domain, url, status, reason, checkedAt: Date.now(),
         ...(frameId ? { frameId } : {}),
+        ...(type ? { type } : {}),
       });
     } catch (e) {
       addLog('collect', `IndexedDB 分析记录写入失败：${e.message}`, 'warn', url);
@@ -604,17 +724,29 @@ export class CollectController {
 
   async stop() {
     const cs = this.cs;
-    if (cs.status === 'idle') return;
+    if (cs.status === 'idle') {
+      if (cs.snowball?.enabled) {
+        cs.snowball.enabled = false;
+        cs.pendingDomain = null;
+        addLog('collect', '用户停止滚雪球接续', 'info');
+        await this.notify(['collectState', 'logs']);
+      }
+      return;
+    }
     cs.status = 'stopping';
+    if (cs.snowball) cs.snowball.enabled = false; // 停止后绝不再自动接续下一域名
     cs.phase = 'phaseStopping';
     addLog('collect', '用户停止收集', 'info');
     await this.notify(['collectState', 'logs']);
     // 抓页/分析循环检测到 stopping 后自行落地为 idle
-    if (!this.busy && !this.scraping) this.finish('stopCollect');
+    if (!this.busy && !this.scraping && !this.opening) this.finish('stopCollect');
   }
 
   async finish(phaseKey) {
     const cs = this.cs;
+    if (cs.status === 'idle') return; // stopping 与循环 finally 可能同时请求收尾
+    const auto = cs.snowball?.enabled && (phaseKey === 'collectDone' || phaseKey === 'analysisDone');
+    if (phaseKey === 'collectFailed' && cs.snowball) cs.snowball.enabled = false;
     cs.status = 'idle';
     cs.phase = phaseKey || '';
     // 收尾时再对账一次四项统计，保证结束态显示与 IndexedDB 表口径一致
@@ -624,17 +756,95 @@ export class CollectController {
       round = `（本轮分析 ${cs.analyzed - this.roundBase.analyzed} / 命中 ${cs.matched - this.roundBase.matched}）`;
       this.roundBase = null;
     }
-    addLog('collect', `收集结束：发现 ${cs.discovered} / 分析 ${cs.analyzed} / 命中 ${cs.matched}${round}`, 'success');
-    this.notify(['collectState', 'logs']).catch(() => {});
+    const failed = phaseKey === 'collectFailed';
+    const stopped = phaseKey === 'stopCollect';
+    addLog('collect', `${failed ? '本轮未完成' : stopped ? '本轮已停止' : '本轮结束'}：发现 ${cs.discovered} / 分析 ${cs.analyzed} / 命中 ${cs.matched}${round}`,
+      failed ? 'warn' : stopped ? 'info' : 'success');
+    await this.notify(['collectState', 'logs']); // 先落盘再切下一阶段，MV3 回收时状态可追溯
+    if (auto && cs.status === 'idle') await this.continueSnowball();
   }
 
-  /** SW 被 alarm 唤醒后续跑：分析续循环；抓页续跑（数据集去重，不会重复入库） */
+  /** 空闲过渡态也落盘：SW 被回收后可由 alarm 补完「收集→分析→下个域名」。 */
+  async continueSnowball() {
+    if (this.transitioning) return;
+    this.transitioning = true;
+    const cs = this.cs;
+    try {
+      if (cs.status !== 'idle' || !cs.snowball?.enabled) return;
+      if (cs.phase === 'collectDone') {
+        try { await this.startAnalysis({ snowballOnly: true }); }
+        catch (e) {
+          cs.snowball.enabled = false;
+          addLog('collect', `滚雪球中断：无法开始分析（${e.message}）`, 'warn');
+          await this.notify(['collectState', 'logs']);
+        }
+      } else if (cs.phase === 'analysisDone') {
+        const seed = await idbGet('seeds', cs.targetDomain).catch(() => null);
+        if (seed && !seed.collectedAt) await idbPut('seeds', { ...seed, collectedAt: Date.now() }).catch(() => {});
+        if (!cs.snowball?.enabled) return; // 等待 IDB 时用户可能已停止
+        const next = cs.pendingDomain || (cs.domainQueue || []).shift();
+        if (!next) {
+          cs.snowball.enabled = false;
+          addLog('collect', '滚雪球结束：无新域名可查', 'info');
+          await this.notify(['collectState', 'logs']);
+          return;
+        }
+        cs.pendingDomain = next;
+        await this.notify(['collectState']); // 出队与当前待开域名一并落盘，重启不会漏查
+        if (!cs.snowball?.enabled) return;
+        try { await this.start(next.domain, cs.provider, { continueSnowball: true, depth: next.depth }); }
+        catch (e) {
+          cs.snowball.enabled = false;
+          addLog('collect', `滚雪球中断（${next.domain}）：${e.message}，可在收集页重新发起`, 'warn');
+          await this.notify(['collectState', 'logs']);
+        }
+      }
+    } finally { this.transitioning = false; }
+  }
+
+  async resumeCollect() {
+    if (this.opening || this.scraping) return;
+    const cs = this.cs;
+    if (cs.phase === 'phaseOpening') {
+      this.opening = true;
+      try {
+        await this.ensureProviderTab();
+        if (cs.status !== 'running') {
+          if (cs.status === 'stopping') await this.finish('stopCollect');
+          return;
+        }
+        cs.phase = 'phaseCapturing';
+        await this.notify(['collectState']);
+      } catch (e) {
+        cs.status = 'idle';
+        cs.phase = 'collectFailed';
+        if (cs.snowball) cs.snowball.enabled = false;
+        addLog('collect', `续跑启动失败：${e.message}`, 'error');
+        await this.notify(['collectState', 'logs']);
+        return;
+      } finally { this.opening = false; }
+    }
+    if (cs.status === 'running') await this.scrapeAllPages();
+    else if (cs.status === 'stopping') await this.finish('stopCollect');
+  }
+
+  /** SW 被 alarm 唤醒后续跑：分析续循环；抓页续跑；过渡态继续滚雪球 */
   resume() {
     const cs = this.cs;
+    if (cs.status === 'idle' && cs.snowball?.enabled) {
+      void this.continueSnowball().catch((e) => {
+        addLog('collect', `滚雪球续跑失败：${e.message}`, 'error');
+        this.notify(['logs']).catch(() => {});
+      });
+      return;
+    }
     if (cs.status !== 'running') return;
-    if (cs.mode === 'analyze' && !this.busy) this.loop();
-    if (cs.mode === 'collect' && !this.scraping) {
-      this.scrapeAllPages().catch(() => {});
+    if ((cs.mode === 'analyze' || cs.mode === 'seeds') && !this.busy) this.loop();
+    if (cs.mode === 'collect' && !this.scraping && !this.opening) {
+      this.resumeCollect().catch((e) => {
+        addLog('collect', `续跑抓取失败：${e.message}`, 'error');
+        this.notify(['logs']).catch(() => {});
+      });
     }
   }
 }

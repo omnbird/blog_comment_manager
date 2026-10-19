@@ -40,8 +40,8 @@
     el.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
-  // 裸按钮兜底：很多简易评论框用不带 type 属性的 <button>（属性选择器匹配不到），按文案识别
-  const SUBMIT_HINT = /post|submit|comment|reply|send|发表|提交|发布|评论/i;
+  // 裸按钮兜底：很多简易评论框/资料页用不带 type 属性的 <button>（属性选择器匹配不到），按文案识别
+  const SUBMIT_HINT = /post|submit|comment|reply|send|save|update|register|join|发表|提交|发布|评论|保存|更新|注册|确定|确认/i;
 
   function findSubmitIn(scope, submitSel) {
     for (const sc of [...new Set([scope, document].filter(Boolean))]) {
@@ -84,17 +84,23 @@
       }
 
       // 表单候选：包含 textarea 的 form（兼容无 form 包裹的评论组件）
+      // 个人主页/资料页没有评论框：把「含网址输入框」的可见 form 也作为候选（填资料留链）
       const forms = [];
       const seen = new Set();
+      const websiteSelectors = selectors.website || [];
       const candidates = [...document.querySelectorAll('form')].filter((f) => f.querySelector('textarea'));
       for (const textarea of document.querySelectorAll('textarea')) {
         if (!textarea.closest('form') && textarea.offsetParent) candidates.push(textarea.closest('div') || textarea);
+      }
+      for (const f of document.querySelectorAll('form')) {
+        if (f.querySelector('textarea, input[type="password"]') || !f.offsetParent) continue;
+        if (websiteSelectors.some((s) => q(s, f)) && f.querySelector('button[type="submit"], input[type="submit"]')) candidates.push(f);
       }
       for (const f of candidates) {
         if (seen.has(f)) continue;
         seen.add(f);
         const html = f.outerHTML.slice(0, 15000);
-        forms.push({ html, visible: !!f.offsetParent });
+        forms.push({ html, visible: !!f.offsetParent, kind: f.querySelector('textarea') ? 'blog_comment' : 'profile' });
       }
       forms.sort((a, b) => (b.visible ? 1 : 0) - (a.visible ? 1 : 0));
 
@@ -133,31 +139,41 @@
         return true;
       };
 
-      put(pick(form.comment), cfg.comment, 'comment');
-      put(pick(form.author), identity.name, 'author');
-      put(pick(form.email), identity.email, 'email');
-      if (form.linkMethod !== 'comment_body') {
-        put(pick(form.url || '#url'), identity.website, 'website');
-      }
-
+      const commentEl = pick(form.comment);
+      const websiteEl = form.linkMethod === 'comment_body' ? null : pick(form.url || '#url');
+      const profileForm = websiteEl && websiteEl.closest && websiteEl.closest('form');
+      const profileOnly = !!(profileForm && websiteEl.offsetParent && !websiteEl.disabled && !websiteEl.readOnly
+        && !profileForm.querySelector('textarea, input[type="password"]')
+        && profileForm.querySelector('button[type="submit"], input[type="submit"]'));
+      // 网址字段必须属于当前表单，不能在资料页误填登录/搜索等其它表单
+      if (profileOnly && !form.url) return { ok: false, error: '资料页未识别到网址字段，请先识别表单' };
+      put(commentEl, cfg.comment, 'comment');
+      put(profileOnly ? q(form.author, profileForm) : pick(form.author), identity.name, 'author');
+      put(profileOnly ? q(form.email, profileForm) : pick(form.email), identity.email, 'email');
+      if (websiteEl) put(websiteEl, identity.website, 'website');
       // 「记住我」复选框
       const saveEl = pick(form.saveInfo);
-      if (saveEl && saveEl.type === 'checkbox' && !saveEl.checked) saveEl.click();
+      if (!profileOnly && saveEl && saveEl.type === 'checkbox' && !saveEl.checked) saveEl.click();
 
       // 找提交按钮备用
-      const scopeEl = scopeHint || (pick(form.comment) && pick(form.comment).closest('form')) || document;
+      const scopeEl = profileOnly ? profileForm : (scopeHint || (commentEl && commentEl.closest('form')) || document);
       const submitBtn = findSubmitIn(scopeEl, form.submit);
 
       lastFill = {
         submitSel: form.submit || '',
+        profileUrlSel: profileOnly ? form.url : '',
+        formSelector: form.formSelector || '',
         commentText: cfg.comment || '', // 提交后探测用：判断评论是否仍在输入框 / 是否已上屏
         resourceUrl: cfg.resourceUrl || null,
         mode: cfg.mode || 'semi',
         submitFound: !!submitBtn,
       };
 
-      if (!filled.comment) return { ok: false, error: '评论文本框未找到或未填入' };
-      return { ok: true, filled, submitFound: lastFill.submitFound };
+      if ((!profileOnly && !filled.comment) || (profileOnly && !filled.website) || !submitBtn) {
+        lastFill = null;
+        return { ok: false, error: '未填入当前表单所需字段，或未找到提交按钮；请人工检查页面' };
+      }
+      return { ok: true, filled, submitFound: true, profileOnly };
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
     }
@@ -221,7 +237,7 @@
   function markForm(form) {
     try {
       const f = form || {};
-      const el = (f.comment && q(f.comment)) || (f.formSelector && q(f.formSelector));
+      const el = (f.comment && q(f.comment)) || (f.url && q(f.url)) || (f.formSelector && q(f.formSelector));
       if (!el) return { ok: false, error: '页面上未找到识别出的表单元素' };
       unmarkForm();
       scrollCenter(el);
@@ -278,8 +294,12 @@
     try {
       if (!lastFill) return { ok: false, error: '尚未填表' };
       let btn = null;
-      const scope = lastFill.formSelector ? q(lastFill.formSelector) : null;
-      btn = findSubmitIn(scope || document, lastFill.submitSel);
+      const scope = lastFill.profileUrlSel
+        ? q(lastFill.profileUrlSel)?.closest('form') : (lastFill.formSelector ? q(lastFill.formSelector) : null);
+      // 资料页绝不退化为全页面搜索按钮，防止误按注册/登录等无关表单
+      btn = lastFill.profileUrlSel
+        ? scope?.querySelector('button[type="submit"], input[type="submit"]')
+        : findSubmitIn(scope || document, lastFill.submitSel);
       if (!btn) return { ok: false, error: '未找到提交按钮' };
       // 提交后探测要用到，先取出来（cleanup 会清空 lastFill）
       const out = { commentText: lastFill.commentText || '', submitSel: lastFill.submitSel || '' };

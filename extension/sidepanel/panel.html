@@ -39,6 +39,11 @@
           <input type="number" id="min-ascore" min="0" max="100" style="width:64px" />
           <span class="hint" style="margin-left:8px;align-self:center" data-i18n="pageAsFilterHint">低于该值的来源页面不入库</span>
         </div>
+        <div class="input-row" style="margin-top:8px">
+          <label><input type="checkbox" id="snowball-enabled"> <span data-i18n="snowballEnable">自动滚雪球（需要已打开 Semrush 工具页）</span></label>
+          <label data-i18n="snowballDepth">深度</label>
+          <input id="snowball-depth" type="number" min="1" max="3" value="2" style="width:50px">
+        </div>
       </div>
 
       <div class="card status-card" id="collect-card">
@@ -61,7 +66,9 @@
           <div class="stat"><div class="num green" id="st-matched">0</div><div class="lbl" data-i18n="stat_matched">博客评论资源</div></div>
         </div>
         <div class="seed-line" id="collect-seeds" hidden></div>
-        <div class="hint-line" data-i18n="matchedHint">命中的博客评论资源已存入「资源库」Tab</div>
+        <button id="btn-scan-seeds" class="btn btn-outline btn-sm" data-i18n="scanSeeds">从资源库提取评论者域名</button>
+        <div id="seed-list" class="hint-line" style="max-height:140px;overflow:auto"></div>
+        <div class="hint-line" data-i18n="matchedHint">命中的资源已存入「资源库」Tab</div>
       </div>
     </section>
 
@@ -107,6 +114,13 @@
         <div class="asst-url" id="asst-url"></div>
       </div>
       <button id="asst-next" class="btn btn-outline btn-block" style="margin-top:0" data-i18n="asstNext">换一个（打开未发布资源）</button>
+      <!-- 批量只自动准备当前一条：打开→AI→填表；永不自动点击 Submit -->
+      <div class="input-row" style="margin-top:6px">
+        <button id="batch-start" class="btn btn-outline btn-sm" data-i18n="batchStart">批量准备</button>
+        <button id="batch-skip" class="btn btn-ghost btn-sm" data-i18n="batchSkip" disabled>跳过本条</button>
+        <button id="batch-stop" class="btn btn-ghost btn-sm" data-i18n="batchStop" disabled>停止批量</button>
+      </div>
+      <div id="batch-progress" class="hint-line" aria-live="polite" hidden></div>
       <div class="input-row" style="margin-top:6px">
         <button id="asst-locate" class="btn btn-outline" data-i18n="asstLocate">定位同行网站</button>
         <input type="text" id="asst-locate-domain" spellcheck="false" data-i18n-ph="asstLocateDomainPh" />

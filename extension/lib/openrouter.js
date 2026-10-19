@@ -119,13 +119,13 @@ export async function classifyPage({ url, title, text }) {
 /** 表单识别：从评论表单 HTML 中识别各字段选择器 */
 export async function detectForm({ formHtml, pageUrl }) {
   const system = [
-    '你是表单识别助手。从博客评论表单的 HTML 中找出各字段对应的 CSS 选择器。',
+    '你是表单识别助手。从博客评论表单或可编辑资料页表单的 HTML 中找出字段选择器。资料页可能没有评论框，只认当前表单的字段；不要选择登录/注册表单。',
     '优先使用 id 选择器（如 #comment），其次 name 属性（如 textarea[name="comment"]）。',
     'linkMethod 表示该站留外链的方式：website_field(有独立网址输入框) / comment_body(只能在正文放链接) / author_link(昵称带链接)。',
     '只输出 JSON：',
     '{"comment":"正文选择器","author":"昵称选择器","email":"邮箱选择器","url":"网址选择器(无则空串)",',
     ' "submit":"提交按钮选择器","saveInfo":"记住我复选框选择器(无则空串)","linkMethod":"website_field","formSelector":"表单选择器"}',
-    '找不到的字段给空字符串。',
+    '找不到的字段给空字符串；资料页没有评论框时 comment 留空，url 必须指向当前可编辑表单的网址字段。',
   ].join('\n');
   const user = `页面: ${pageUrl}\n表单 HTML:\n${(formHtml || '').slice(0, LIMITS.formHtmlChunk)}`;
   const out = await chatJSON('formDetect', system, user, { maxTokens: 1000, temperature: 0.1 });

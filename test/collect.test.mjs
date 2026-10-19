@@ -22,11 +22,12 @@ globalThis.chrome = {
   runtime: { sendMessage: () => Promise.reject(new Error('no receiver')) },
 };
 
-let CollectController, idbPutAll, mergeAnalyzeResults;
+let CollectController, idbPutAll, idbGetAll, idbGet, getState, mergeAnalyzeResults, decideAnalysis;
 
 before(async () => {
-  ({ CollectController, mergeAnalyzeResults } = await import('../extension/background/collect.js'));
-  ({ idbPutAll } = await import('../extension/lib/idb.js'));
+  ({ CollectController, mergeAnalyzeResults, decideAnalysis } = await import('../extension/background/collect.js'));
+  ({ idbPutAll, idbGetAll, idbGet } = await import('../extension/lib/idb.js'));
+  ({ getState } = await import('../extension/lib/storage.js'));
   const bl = (url) => ({ targetDomain: 'example.com', url, domain: 'b.com' });
   await idbPutAll('backlinks', [
     bl('https://a.com/1'), bl('https://a.com/2'), bl('https://a.com/3'),
@@ -99,4 +100,129 @@ test('mergeAnalyzeResults：只有子框架有效时也能取值（主框架注�
   const r = mergeAnalyzeResults([{ frameId: 2, result: okFrame }]);
   assert.equal(r.data.hasForm, true);
   assert.equal(r.frameId, 2);
+});
+
+// ---------------- 个人主页（profile）类页面：规则判定 ----------------
+
+const profileMain = { ok: true, url: 'https://x.com/u/1', title: '资料页', text: '', hasForm: false, hasProfileForm: true, loginRequired: false, hasCaptcha: false };
+
+test('mergeAnalyzeResults：hasProfileForm 跨框架取并集，命中资料页时 frameId 指向该框架', () => {
+  const r = mergeAnalyzeResults([{ frameId: 0, result: okMain }, { frameId: 4, result: profileMain }]);
+  assert.equal(r.data.hasForm, false);
+  assert.equal(r.data.hasProfileForm, true);
+  assert.equal(r.frameId, 4);
+});
+
+test('decideAnalysis：评论表单优先于资料页，验证码降级为 captcha', () => {
+  assert.deepEqual(decideAnalysis({ ok: true, hasForm: true }).status, 'ready');
+  assert.deepEqual(decideAnalysis({ ok: true, hasForm: true }).type, 'blog_comment');
+  assert.equal(decideAnalysis({ ok: true, hasForm: true, hasCaptcha: true }).status, 'captcha');
+  // 两者同时命中（合并结果）→ 算博客评论
+  assert.equal(decideAnalysis({ ok: true, hasForm: true, hasProfileForm: true }).type, 'blog_comment');
+});
+
+test('decideAnalysis：资料页网址字段 → profile 资源', () => {
+  const v = decideAnalysis({ ok: true, hasProfileForm: true });
+  assert.equal(v.status, 'ready');
+  assert.equal(v.type, 'profile');
+  assert.equal(decideAnalysis({ ok: true, hasProfileForm: true, hasCaptcha: true }).status, 'captcha');
+});
+
+test('decideAnalysis：登录优先、无表单为 no_form、无返回为 invalid', () => {
+  assert.equal(decideAnalysis({ ok: true, loginRequired: true, hasForm: true }).status, 'login');
+  assert.equal(decideAnalysis({ ok: true }).status, 'no_form');
+  assert.equal(decideAnalysis({ ok: true, loginRequired: true, hasProfileForm: true }).status, 'login');
+  assert.equal(decideAnalysis(null).status, 'invalid');
+  assert.equal(decideAnalysis({ ok: false, error: 'boom' }).status, 'invalid');
+});
+
+// ---------------- 滚雪球：种子入库、深度/去重、队列接续 ----------------
+
+test('captureSeeds：排除页面/来源站与代理域名，按域名去重并排入深度 1 队列', async () => {
+  const cs = getState().collectState;
+  Object.assign(cs, { provider: 'semrush', targetDomain: 'example.com', domainQueue: [],
+    snowball: { enabled: true, maxDepth: 1, currentDepth: 0, visited: ['example.com'] } });
+  const c = new CollectController(async () => {});
+  const data = { commenterLinks: ['https://www.newsite.org/a', 'https://newsite.org/b',
+    'https://blog.com/other', 'https://example.com/home', 'https://semrush.com/', 'https://facebook.com/me'] };
+  assert.equal(await c.captureSeeds('https://blog.com/post', data, 'example.com', 1), 1);
+  assert.deepEqual(cs.domainQueue, [{ domain: 'newsite.org', depth: 1 }]);
+  assert.equal((await idbGet('seeds', 'newsite.org')).fromUrl, 'https://blog.com/post');
+  assert.equal(await c.captureSeeds('https://blog.com/post', data, 'example.com', 1), 0);
+  assert.equal(cs.domainQueue.length, 1);
+});
+
+test('captureSeeds：深度超限只入库不排队；已有种子但未查过也可加入新一轮队列', async () => {
+  const cs = getState().collectState;
+  cs.domainQueue = [];
+  cs.snowball = { enabled: true, maxDepth: 1, currentDepth: 1, visited: ['example.com'] };
+  const c = new CollectController(async () => {});
+  await c.captureSeeds('https://blog.com/p2', { commenterLinks: ['https://deeper.org/'] }, 'example.com', 2);
+  assert.equal(cs.domainQueue.length, 0);
+  assert.ok(await idbGet('seeds', 'deeper.org'));
+  await c.captureSeeds('https://blog.com/p1', { commenterLinks: ['https://newsite.org/'] }, 'example.com', 1);
+  assert.deepEqual(cs.domainQueue, [{ domain: 'newsite.org', depth: 1 }]);
+});
+
+test('startSeedScan：从已入库分析资源建立扫描队列，不自动提交且不改结论', async () => {
+  const cs = getState().collectState;
+  Object.assign(cs, { status: 'idle', domainQueue: [], snowball: { enabled: true, visited: [] } });
+  const c = new CollectController(async () => {});
+  c.loop = async () => {}; // 这里只测排队与状态落盘，不访问浏览器
+  await c.startSeedScan();
+  assert.equal(cs.mode, 'seeds');
+  assert.equal(cs.snowball.enabled, false);
+  assert.ok(cs.queue.some((r) => r.url === 'https://a.com/1'));
+  assert.equal((await idbGetAll('analysis')).find((r) => r.url === 'https://a.com/1').status, 'ready');
+  cs.status = 'idle';
+});
+
+test('finish：分析完成后按持久化域名队列接续，停止/失败则不继续', async () => {
+  const cs = getState().collectState;
+  Object.assign(cs, { status: 'running', mode: 'analyze', targetDomain: 'example.com', provider: 'semrush',
+    domainQueue: [{ domain: 'newsite.org', depth: 1 }],
+    snowball: { enabled: true, maxDepth: 2, currentDepth: 0, visited: ['example.com'] } });
+  const calls = [];
+  const c = new CollectController(async () => {});
+  c.start = async (...args) => { calls.push(args); };
+  await c.finish('analysisDone');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'newsite.org');
+  assert.deepEqual(calls[0][2], { continueSnowball: true, depth: 1 });
+  assert.equal(cs.domainQueue.length, 0);
+  cs.status = 'running';
+  cs.domainQueue = [{ domain: 'deeper.org', depth: 2 }];
+  await c.stop();
+  assert.equal(cs.snowball.enabled, false);
+  assert.equal(calls.length, 1);
+});
+
+test('resumeCollect：SW 在数据源打开阶段回收，先重新确认数据源页再恢复抓取', async () => {
+  const cs = getState().collectState;
+  Object.assign(cs, { status: 'running', mode: 'collect', phase: 'phaseOpening',
+    snowball: { enabled: false }, targetDomain: 'example.com', provider: 'semrush' });
+  const c = new CollectController(async () => {});
+  const calls = [];
+  c.ensureProviderTab = async () => { calls.push('open'); };
+  c.scrapeAllPages = async () => { calls.push('scrape'); };
+  await c.resumeCollect();
+  assert.deepEqual(calls, ['open', 'scrape']);
+  assert.equal(cs.phase, 'phaseCapturing');
+  assert.equal(c.opening, false);
+  cs.status = 'idle';
+});
+
+test('continueSnowball：SW 在域名出队后回收，恢复 pendingDomain 不丢域名', async () => {
+  const cs = getState().collectState;
+  Object.assign(cs, { status: 'idle', mode: 'analyze', phase: 'analysisDone', targetDomain: 'example.com',
+    provider: 'semrush', domainQueue: [], pendingDomain: { domain: 'newsite.org', depth: 1 },
+    snowball: { enabled: true, maxDepth: 2, currentDepth: 0, visited: ['example.com'] } });
+  const c = new CollectController(async () => {});
+  const seen = [];
+  c.start = async (...args) => { seen.push(args); };
+  await c.continueSnowball();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0][0], 'newsite.org');
+  assert.equal(seen[0][2].depth, 1);
+  cs.snowball.enabled = false;
 });

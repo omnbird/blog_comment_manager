@@ -31,6 +31,8 @@ export const DEFAULT_SETTINGS = {
 
 export const LIMITS = {
   maxQueue: 5000,        // 收集队列上限
+  maxSnowballDomains: 20, // 单轮自动滚雪球最多处理的域名数（含根域名）
+  maxSeedScan: 200,      // 一次「从资源库提取种子」最多扫描的页面数
   logCap: 300,           // 日志保留条数
   navTimeoutMs: 30000,   // 页面加载超时
   formHtmlChunk: 15000,  // 送 AI 识别的表单 HTML 截断长度
@@ -79,6 +81,8 @@ export const PROVIDERS = {
 export const ANALYZE_SELECTORS = {
   commentForm: ['form.comment-form', '#commentform', 'form[action*="wp-comments-post"]', 'form[action*="comments"]'],
   commentTextarea: ['#comment', 'textarea[name="comment"]', 'form textarea'],
+  // 个人主页/资料页：没有评论框，但有「网址」输入框（在表单里）——用来识别 profile 类资源
+  websiteInput: ['input[name="url"]', 'input[name="website"]', 'input[name="user_url"]', 'input[name="homepage"]', 'input[type="url"]', '#url', '#website', '#user_url'],
   loginRequiredText: ['p.must-log-in', '.login-required', '#login-required'],
   commentList: ['.comment-list', '#comments ol', 'ol.comment-list', '.comments-list'],
   commentAuthorLink: ['.comment-author a', '.fn a', '.comment-meta a'],
@@ -93,7 +97,7 @@ export const PUBLISH_SELECTORS = {
   comment: ['#comment', 'textarea[name="comment"]'],
   author: ['#author', 'input[name="author"]'],
   email: ['#email', 'input[name="email"]'],
-  website: ['#url', 'input[name="url"]'],
+  website: ['#url', '#website', '#user_url', 'input[name="url"]', 'input[name="website"]', 'input[name="user_url"]', 'input[name="homepage"]', 'input[type="url"]'],
   submit: ['#submit', 'input[type="submit"]', 'button[type="submit"]'],
   saveInfo: ['#wp-comment-cookies-consent', 'input[name="wp-comment-cookies-consent"]'],
   captcha: ['.g-recaptcha', 'iframe[src*="recaptcha"]', '#captcha', '.h-captcha'],
