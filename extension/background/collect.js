@@ -4,12 +4,42 @@
  * 2. 直接从页面表格 DOM 抓取外链行（a[data-test-source-url]），只保留带「博客」标签的来源
  * 3. 抓完一页随机等 3-9s → 点击页面上的「下一页」按钮 → 等表格刷新 → 依次抓完全部页
  * 4. 「开始分析」单独触发：数据集逐条访问 → 分析器采集 → 规则判定（登录/表单/验证码）→ 命中入库
- * 5. 评论区提取评论者网站作为滚雪球种子
+ * 5. ⬜ 未实现：评论区提取评论者网站作为滚雪球种子（analyzer 已采集 commentHtml，
+ *    但 analyzeOne 未接线；零件见 lib/util.js 的 extractCommenterSites，详见 NOTES）
  */
 import { getState, save, addLog } from '../lib/storage.js';
 import { PROVIDERS, ANALYZE_SELECTORS, LOGIN_HINTS, LIMITS } from '../lib/config.js';
 import { idbPutAll, idbPut, idbGet, idbGetDomain } from '../lib/idb.js';
 import { waitTabComplete, sleep, hostMatches } from '../lib/util.js';
+
+/**
+ * 合并跨框架的分析结果（评论表单可能在 iframe 里，如 Disqus）。
+ * 规则：登录提示/表单/验证码取各框架并集；标题/正文等展示字段优先主框架；
+ * frameId 返回「命中表单」的框架（后续可用于把表单定位到正确框架），无表单时为主框架。
+ * frames: [{ frameId, result }]，result 为 analyzer.js 的返回值。
+ */
+export function mergeAnalyzeResults(frames) {
+  const list = Array.isArray(frames) ? frames : [];
+  const valid = list.filter((f) => f && f.result && f.result.ok);
+  if (!valid.length) {
+    const failed = list.find((f) => f && f.result && !f.result.ok);
+    return { data: null, frameId: 0, error: (failed && failed.result.error) || '' };
+  }
+  const main = valid.find((f) => f.frameId === 0) || valid[0];
+  const formFrame = valid.find((f) => f.result.hasForm) || null;
+  const host = formFrame || main;
+  const data = {
+    ...main.result,
+    ...host.result,
+    title: main.result.title,           // 标题/正文取主框架，iframe 里的正文不是文章正文
+    text: main.result.text,
+    url: main.result.url,
+    loginRequired: valid.some((f) => f.result.loginRequired),
+    hasForm: valid.some((f) => f.result.hasForm),
+    hasCaptcha: valid.some((f) => f.result.hasCaptcha),
+  };
+  return { data, frameId: formFrame ? formFrame.frameId || 0 : main.frameId || 0 };
+}
 
 export class CollectController {
   constructor(notify) {
@@ -501,14 +531,20 @@ export class CollectController {
         return;
       }
       await sleep(LIMITS.pageSettleMs);
-      await chrome.scripting.executeScript({ target: { tabId }, files: ['content/analyzer.js'] });
-      const [res] = await chrome.scripting.executeScript({
-        target: { tabId },
-        func: (cfg) => window.__BCM_ANALYZE__ && window.__BCM_ANALYZE__(cfg),
+      await this.injectAnalyzer(tabId);
+      const cfg = {
+        func: (c) => window.__BCM_ANALYZE__ && window.__BCM_ANALYZE__(c),
         args: [{ selectors: ANALYZE_SELECTORS, loginHints: LOGIN_HINTS }],
-      });
-      const data = res && res.result;
-      if (!data || !data.ok) throw new Error((data && data.error) || '分析器无返回（页面可能被反爬拦截）');
+      };
+      // 评论表单可能在 iframe 里：默认全框架注入与执行，个别框架不可注入时退回主框架
+      let frames;
+      try {
+        frames = await chrome.scripting.executeScript({ ...cfg, target: { tabId, allFrames: true } });
+      } catch {
+        frames = await chrome.scripting.executeScript({ ...cfg, target: { tabId } });
+      }
+      const { data, frameId, error } = mergeAnalyzeResults(frames);
+      if (!data) throw new Error(error || '分析器无返回（页面可能被反爬拦截）');
 
       // 规则判定：要登录 → 跳过；无评论表单 → 不入库；有表单 → 命中（有验证码标记状态）
       // 可用资源 = analysis 表里命中结论的记录，不再单独写 resources 表
@@ -524,7 +560,7 @@ export class CollectController {
       }
       // matched 不在运行中增量累加：由 loop 每条的 syncStatsFromIdb 对账得出
       await this.recordAnalysis(cs.targetDomain, url, data.hasCaptcha ? 'captcha' : 'ready',
-        data.hasCaptcha ? '命中，有验证码' : '命中，可发布');
+        data.hasCaptcha ? '命中，有验证码' : '命中，可发布', frameId);
       addLog('collect', `命中博客评论资源（评论表单=有${data.hasCaptcha ? '，验证码=有' : ''}）`, 'success', url);
     } catch (e) {
       // 任何异常：中断当前页加载，按无效资源记录原因，再抛给外层计入「已分析」
@@ -534,11 +570,23 @@ export class CollectController {
     }
   }
 
-  /** 分析结论写入 IndexedDB（失败只告警，不影响主流程）；保留已有记录的 enabled 启停标记 */
-  async recordAnalysis(domain, url, status, reason) {
+  /** 注入 analyzer.js 到所有框架（评论表单可能在 iframe 里）；个别框架不可注入时退回主框架 */
+  async injectAnalyzer(tabId) {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content/analyzer.js'] });
+    } catch {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['content/analyzer.js'] });
+    }
+  }
+
+  /** 分析结论写入 IndexedDB（失败只告警，不影响主流程）；保留已有记录的 enabled 启停标记；frameId 仅命中表单时记录 */
+  async recordAnalysis(domain, url, status, reason, frameId = 0) {
     try {
       const old = await idbGet('analysis', [domain, url]).catch(() => null);
-      await idbPut('analysis', { ...(old || {}), targetDomain: domain, url, status, reason, checkedAt: Date.now() });
+      await idbPut('analysis', {
+        ...(old || {}), targetDomain: domain, url, status, reason, checkedAt: Date.now(),
+        ...(frameId ? { frameId } : {}),
+      });
     } catch (e) {
       addLog('collect', `IndexedDB 分析记录写入失败：${e.message}`, 'warn', url);
     }

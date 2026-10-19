@@ -63,7 +63,7 @@ test/                        # Node 自带 node:test 单测（见下）
 无构建步骤。测试用 Node 自带 runner，零依赖：
 
 ```bash
-# 在仓库根目录运行全部测试（70 个用例）
+# 在仓库根目录运行全部测试（77 个用例）
 node --test test/*.test.mjs
 
 # 单个文件

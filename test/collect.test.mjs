@@ -22,10 +22,10 @@ globalThis.chrome = {
   runtime: { sendMessage: () => Promise.reject(new Error('no receiver')) },
 };
 
-let CollectController, idbPutAll;
+let CollectController, idbPutAll, mergeAnalyzeResults;
 
 before(async () => {
-  ({ CollectController } = await import('../extension/background/collect.js'));
+  ({ CollectController, mergeAnalyzeResults } = await import('../extension/background/collect.js'));
   ({ idbPutAll } = await import('../extension/lib/idb.js'));
   const bl = (url) => ({ targetDomain: 'example.com', url, domain: 'b.com' });
   await idbPutAll('backlinks', [
@@ -58,4 +58,45 @@ test('statsBaseline：无数据域名四项全为 0', async () => {
     [base.discovered, base.analyzed, base.queued, base.matched],
     [0, 0, 0, 0],
   );
+});
+
+// ---------------- 跨框架分析结果合并（P0-3a：评论表单可能在 iframe 里） ----------------
+
+const okMain = { ok: true, url: 'https://x.com/a', title: '主框架标题', text: '主框架正文', hasForm: false, loginRequired: false, hasCaptcha: false };
+const okFrame = { ok: true, url: 'https://x.com/a', title: '', text: '', hasForm: true, loginRequired: false, hasCaptcha: true };
+
+test('mergeAnalyzeResults：主框架无表单、iframe 有表单 → 命中并带 frameId', () => {
+  const r = mergeAnalyzeResults([
+    { frameId: 0, result: okMain },
+    { frameId: 3, result: okFrame },
+  ]);
+  assert.equal(r.data.hasForm, true);
+  assert.equal(r.data.hasCaptcha, true);
+  assert.equal(r.frameId, 3);              // 命中表单的框架
+  assert.equal(r.data.title, '主框架标题'); // 标题/正文仍取主框架
+  assert.equal(r.data.text, '主框架正文');
+});
+
+test('mergeAnalyzeResults：任一框架要求登录即算登录（并集）', () => {
+  const loginFrame = { ...okMain, loginRequired: true };
+  const r = mergeAnalyzeResults([
+    { frameId: 0, result: okMain },
+    { frameId: 5, result: loginFrame },
+  ]);
+  assert.equal(r.data.loginRequired, true);
+  assert.equal(r.frameId, 0); // 无表单 → 回落主框架
+});
+
+test('mergeAnalyzeResults：全部失败 → data 为 null 且带错误；空数组同理', () => {
+  const r = mergeAnalyzeResults([{ frameId: 0, result: { ok: false, error: 'boom' } }]);
+  assert.equal(r.data, null);
+  assert.equal(r.error, 'boom');
+  assert.equal(mergeAnalyzeResults([]).data, null);
+  assert.equal(mergeAnalyzeResults(null).data, null);
+});
+
+test('mergeAnalyzeResults：只有子框架有效时也能取值（主框架注入失败）', () => {
+  const r = mergeAnalyzeResults([{ frameId: 2, result: okFrame }]);
+  assert.equal(r.data.hasForm, true);
+  assert.equal(r.frameId, 2);
 });
