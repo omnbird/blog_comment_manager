@@ -1,8 +1,9 @@
 /**
- * OpenRouter 网关客户端。四个模型角色按设置里的 models 映射。
+ * AI 对话客户端：OpenRouter 与智谱直连共用提示词、节流、超时和解析逻辑。
  */
 import { getState } from './storage.js';
 import { LIMITS } from './config.js';
+import { AI_PROVIDERS, activeAiProvider, aiModel, aiRequestBody } from './ai-provider.js';
 
 const API_BASE = 'https://openrouter.ai/api/v1';
 let _lastCallAt = 0;
@@ -15,37 +16,33 @@ async function throttle() {
 
 export function getModel(role) {
   const { settings } = getState();
-  return settings.models[role] || settings.models.classify;
+  return aiModel(settings, role);
 }
 
 /** 基础对话。返回 assistant 文本。 */
 export async function chat(role, messages, { maxTokens = 1000, temperature = 0.4, json = true } = {}) {
   const { settings } = getState();
-  const key = settings.openrouterKey;
-  if (!key) throw new Error('未配置 OpenRouter API Key，请先到设置页填写');
+  const provider = activeAiProvider(settings);
+  const config = AI_PROVIDERS[provider];
+  const key = settings[config.keyField];
+  if (!key) throw new Error(`未配置${provider === 'zhipu' ? '智谱' : 'OpenRouter'} API Key，请先到设置页填写`);
   await throttle();
-  const body = {
-    model: getModel(role),
-    messages,
-    max_tokens: maxTokens,
-    temperature,
-    // 压低思考模型的推理强度：GLM 这类模型默认思考很长，会把 max_tokens 吃光导致 content 为空
-    reasoning: { effort: LIMITS.aiReasoningEffort },
-  };
-  if (json) body.response_format = { type: 'json_object' };
+  // GLM-5.3-Flash 默认为高强度思考；使用官方 reasoning_effort 控制，避免耗尽正文 token。
+  const body = aiRequestBody(provider, getModel(role), messages, { maxTokens, temperature, json,
+    effort: LIMITS.aiReasoningEffort });
   // 超时主动中止：请求挂死时 SW 会一直等，助手页步骤按钮就被永久卡住
   const timeoutMs = Number(settings.aiTimeoutMs) || 20000;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   let res;
   try {
-    res = await fetch(`${API_BASE}/chat/completions`, {
+    res = await fetch(config.chatUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${key}`,
         'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://localhost/extension',
-        'X-Title': 'Blog Comment Backlink Manager',
+        ...(provider === 'openrouter' ? { 'HTTP-Referer': 'https://localhost/extension',
+          'X-Title': 'Blog Comment Backlink Manager' } : {}),
       },
       body: JSON.stringify(body),
       signal: ctrl.signal,
@@ -57,8 +54,8 @@ export async function chat(role, messages, { maxTokens = 1000, temperature = 0.4
     clearTimeout(timer);
   }
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`OpenRouter ${res.status}: ${text.slice(0, 200)}`);
+    // 服务端错误可能回显敏感输入；只展示状态码和固定文案，不记录响应体。
+    throw new Error(`${provider === 'zhipu' ? '智谱' : 'OpenRouter'} 请求失败（HTTP ${res.status}）`);
   }
   const data = await res.json();
   const choice = data.choices?.[0];
@@ -66,7 +63,7 @@ export async function chat(role, messages, { maxTokens = 1000, temperature = 0.4
   if (typeof content !== 'string' || !content) {
     // finish_reason=length 且 content 为空：思考 token 吃光了 max_tokens 额度
     const why = choice?.finish_reason === 'length' ? '（输出被 max_tokens 截断：思考占用了全部额度）' : '';
-    throw new Error(`OpenRouter 返回为空${why}`);
+    throw new Error(`${provider === 'zhipu' ? '智谱' : 'OpenRouter'} 返回为空${why}`);
   }
   return content;
 }
@@ -87,13 +84,30 @@ export async function chatJSON(role, system, user, opts = {}) {
 }
 
 /** 测试 API Key 是否有效，成功返回 {ok, label, usage} */
-export async function testKey(key) {
-  const res = await fetch(`${API_BASE}/key`, {
-    headers: { Authorization: `Bearer ${key}` },
-  });
-  if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
-  const data = await res.json().catch(() => ({}));
-  return { ok: true, label: data?.data?.label || '', usage: data?.data?.usage ?? null, limit: data?.data?.limit ?? null };
+export async function testKey(key, provider = 'openrouter', model = '') {
+  if (!AI_PROVIDERS[provider]) return { ok: false, error: '不支持的 AI 服务商' };
+  if (!String(key || '').trim()) return { ok: false, error: '请先填写 API Key' };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    if (provider === 'openrouter') {
+      const res = await fetch(`${API_BASE}/key`, { headers: { Authorization: `Bearer ${key}` }, signal: ctrl.signal });
+      if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+      const data = await res.json().catch(() => ({}));
+      return { ok: true, label: data?.data?.label || '', usage: data?.data?.usage ?? null, limit: data?.data?.limit ?? null };
+    }
+    // 智谱无 OpenRouter /key 端点：以一次极短的真实推理验证 Key + 模型/额度是否可用。
+    const selected = String(model || '').trim() || 'glm-5.3-flash';
+    const res = await fetch(AI_PROVIDERS.zhipu.chatUrl, {
+      method: 'POST', signal: ctrl.signal,
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(aiRequestBody('zhipu', selected, [{ role: 'user', content: '回复 OK' }],
+        { maxTokens: 128, temperature: 0, json: false, effort: 'low' })),
+    });
+    return res.ok ? { ok: true, label: selected } : { ok: false, error: `HTTP ${res.status}（检查 Key、模型名及账户额度）` };
+  } catch (e) {
+    return { ok: false, error: ctrl.signal.aborted ? '连接超时（15 秒）' : '网络连接失败' };
+  } finally { clearTimeout(timer); }
 }
 
 // ================= 四个 AI 角色 =================

@@ -1,0 +1,32 @@
+/** 首页引导与人工发布工作流（不模拟浏览器）。 */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { homeNextAction, missingPublishSteps, publishAction } from '../extension/lib/workflow.js';
+
+const ready = { resources: [{ url: 'https://blog.example/post' }],
+  assistantTask: { targetUrl: 'https://mine.example' }, settings: { hasKey: true } };
+
+test('首页按资源 → 目标地址 → Key → 发布引导', () => {
+  assert.equal(homeNextAction({}), 'import');
+  assert.equal(homeNextAction({ ...ready, assistantTask: {} }), 'task');
+  assert.equal(homeNextAction({ ...ready, settings: { hasKey: false } }), 'key');
+  assert.equal(homeNextAction(ready), 'publish');
+});
+
+test('发布主操作按前提与当前页面状态引导，绝不返回自动提交动作', () => {
+  assert.equal(publishAction({ ...ready, assistantTask: {} }, ''), 'task');
+  assert.equal(publishAction({ ...ready, settings: { hasKey: false } }, ''), 'resource');
+  assert.equal(publishAction({ ...ready, settings: { hasKey: false } }, 'https://blog.example/post'), 'key');
+  assert.equal(publishAction(ready, ''), 'resource');
+  assert.equal(publishAction(ready, 'https://blog.example/post'), 'prepare');
+  assert.equal(publishAction({ ...ready, publish: { resourceUrl: 'https://blog.example/post', stage: 'awaiting_review' } },
+    'https://blog.example/post'), 'review');
+  assert.equal(publishAction({ ...ready, publish: { resourceUrl: 'https://other.example', stage: 'awaiting_review' } },
+    'https://blog.example/post'), 'prepare');
+});
+
+test('准备步骤可由后台快照恢复，仅补缺失项，最后始终只填表', () => {
+  assert.deepEqual(missingPublishSteps(), ['summarize', 'detectForm', 'genComment', 'fill']);
+  assert.deepEqual(missingPublishSteps({ sumTitle: '标题', summary: '摘要', formDetected: true }), ['genComment', 'fill']);
+  assert.deepEqual(missingPublishSteps({ sumTitle: '标题', summary: '摘要', formDetected: true, comment: '内容' }), ['fill']);
+});

@@ -81,6 +81,40 @@ test('chat 超过 aiTimeoutMs 主动中止并报超时', async () => {
   getState().settings.aiTimeoutMs = 20000; // 还原，避免影响其他用例
 });
 
+test('智谱直连用自己的 Key/模型/官方端点与低强度 reasoning_effort', async () => {
+  const s = getState().settings;
+  s.aiProvider = 'zhipu';
+  s.zhipuKey = 'zhipu-secret';
+  s.zhipuModels = { classify: 'glm-5.3-flash' };
+  let captured;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, headers: init.headers, body: JSON.parse(init.body) };
+    return { ok: true, json: async () => ({ choices: [{ message: { content: '完成' } }] }) };
+  };
+  assert.equal(await chat('classify', [{ role: 'user', content: '你好' }]), '完成');
+  assert.equal(captured.url, 'https://open.bigmodel.cn/api/paas/v4/chat/completions');
+  assert.equal(captured.headers.Authorization, 'Bearer zhipu-secret');
+  assert.equal('HTTP-Referer' in captured.headers, false);
+  assert.equal(captured.body.model, 'glm-5.3-flash');
+  assert.equal(captured.body.reasoning_effort, 'low');
+  assert.equal('reasoning' in captured.body, false);
+  s.aiProvider = 'openrouter';
+});
+
+test('智谱连接测试使用最小对话，错误不返回原始响应体', async () => {
+  let captured;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, body: JSON.parse(init.body), signal: init.signal };
+    return { ok: false, status: 401, text: async () => 'SECRET' };
+  };
+  const bad = await testKey('wrong', 'zhipu', 'glm-5.3-flash');
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error.includes('SECRET'), false);
+  assert.equal(captured.body.model, 'glm-5.3-flash');
+  assert.equal(captured.body.reasoning_effort, 'low');
+  assert.equal(captured.signal instanceof AbortSignal, true);
+});
+
 test('chat 请求体带低强度 reasoning（防思考模型吃光 max_tokens）', async () => {
   let captured;
   globalThis.fetch = async (url, init) => {

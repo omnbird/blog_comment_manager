@@ -4,9 +4,14 @@
  */
 
 export const DEFAULT_MODEL = 'z-ai/glm-5.3-flash';
+// 模型名是各服务商自己的标识；仅在用户切换服务商时采用该服务商默认值。
+export const ZHIPU_MODEL = 'glm-5.3-flash';
 
 export const DEFAULT_SETTINGS = {
+  aiProvider: 'openrouter', // 旧数据默认继续走 OpenRouter，不因升级悄悄改渠道
   openrouterKey: '',
+  zhipuKey: '',
+  zhipuModels: { discover: ZHIPU_MODEL, classify: ZHIPU_MODEL, formDetect: ZHIPU_MODEL, commentGen: ZHIPU_MODEL },
   models: {
     discover: DEFAULT_MODEL,   // 链接发现模型：从页面 HTML 提取候选外链
     classify: DEFAULT_MODEL,   // 链接分类模型：判断是否为可评论资源

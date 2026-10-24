@@ -36,7 +36,7 @@ const state = {
   collectState: EMPTY_COLLECT(),
   assistantTask: EMPTY_ASSISTANT_TASK(),
   publishRuntime: null,  // 助手会话状态 {resourceUrl, tabId, stage, refDomain, uiStatus, manual}
-  lastPublish: null,     // 上次 Submit 成功的发布 {url, targetUrl, taskName, publishedAt, note}（备注标记的对象）
+  lastPublish: null,     // 上次人工确认的发布 {url, targetUrl, taskName, publishedAt, note}（备注标记对象）
   logs: [],              // {t, src, msg, level, url}
   loaded: false,
 };
@@ -51,7 +51,10 @@ export async function load() {
   const saved = data[STORAGE_KEY];
   if (saved) {
     Object.assign(state, {
-      settings: { ...JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), ...saved.settings, models: { ...DEFAULT_SETTINGS.models, ...(saved.settings?.models || {}) }, identity: { ...DEFAULT_SETTINGS.identity, ...(saved.settings?.identity || {}) } },
+      settings: { ...JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), ...saved.settings,
+        models: { ...DEFAULT_SETTINGS.models, ...(saved.settings?.models || {}) },
+        zhipuModels: { ...DEFAULT_SETTINGS.zhipuModels, ...(saved.settings?.zhipuModels || {}) },
+        identity: { ...DEFAULT_SETTINGS.identity, ...(saved.settings?.identity || {}) } },
       collectState: { ...EMPTY_COLLECT(), ...(saved.collectState || {}) },
       assistantTask: { ...EMPTY_ASSISTANT_TASK(), ...(saved.assistantTask || {}) },
       publishRuntime: saved.publishRuntime || null,
@@ -125,7 +128,7 @@ export async function clearAll() {
   state.lastPublish = null;
   state.logs = [];
   // 等待清空所有表后才回包，否则快照仍能读到旧记录、后台残留任务也可能再次写回
-  await Promise.all(['backlinks', 'analysis', 'published', 'templates', 'seeds'].map((s) => idbClear(s)));
+  await Promise.all(['backlinks', 'analysis', 'published', 'templates', 'seeds', 'projects'].map((s) => idbClear(s)));
 }
 
 // ---------- 日志 ----------

@@ -25,6 +25,7 @@ import { getState, addLog } from '../lib/storage.js';
 import { PUBLISH_SELECTORS, SUBMIT_HINTS, LIMITS } from '../lib/config.js';
 import { idbGet, idbPut, idbPutAll, idbGetAll } from '../lib/idb.js';
 import { fmtDateTime, samePageUrl, classifySubmitResult, sleep, waitTabComplete } from '../lib/util.js';
+import { projectId } from '../lib/projects.js';
 import { detectForm, generateComment, generateIdentity, summarizeArticle, translateComment } from '../lib/openrouter.js';
 
 /** AI 表单识别失败时的兜底选择器（WordPress 默认评论表单） */
@@ -49,8 +50,8 @@ function langMatches(artLang, target) {
 
 /** 对当前目标网址筛未发布资源，供「换一个」与批量准备共用（纯函数，按 URL 去重）。 */
 export function selectPublishCandidates(analysis, published, targetUrl) {
-  if (!targetUrl) return [];
-  const done = new Set((published || []).filter((r) => r && r.targetUrl === targetUrl).map((r) => r.url));
+  if (!projectId(targetUrl)) return [];
+  const done = new Set((published || []).filter((r) => r && projectId(r.targetUrl) === projectId(targetUrl)).map((r) => r.url));
   const disabled = new Set((analysis || []).filter((r) => r && r.enabled === false).map((r) => r.url));
   const seen = new Set();
   return [...(analysis || [])]
@@ -83,7 +84,7 @@ export class PublishAssistant {
     const t = st.assistantTask || {};
     return {
       name: t.name || '',
-      targetUrl: t.targetUrl || st.settings.identity.website || '',
+      targetUrl: projectId(t.targetUrl || st.settings.identity.website) || t.targetUrl || st.settings.identity.website || '',
       siteIntro: t.siteIntro || '',
       mainKeyword: t.mainKeyword || '',
     };
@@ -408,7 +409,7 @@ export class PublishAssistant {
           { form, comment: m.comment, identity: m.identity, mode: 'semi', resourceUrl: url });
         if (!f || !f.ok) throw new Error((f && f.error) || '未知错误');
         addLog('publish', `表单已填入（正文:${f.filled.comment ? '✓' : '✗'} 昵称:${f.filled.author ? '✓' : '✗'} 邮箱:${f.filled.email ? '✓' : '✗'} 网址:${f.filled.website ? '✓' : '✗'}）`, 'info', url);
-        // fill 成功后进入待确认阶段：面板按 stage === 'awaiting_review' 解锁 Submit / Skip
+        // fill 成功后进入待确认阶段：面板允许人工记账/跳过，绝不由插件代点提交
         rt.stage = 'awaiting_review';
         rt.uiStatus = { key: 'asstReady' };
       }
@@ -431,6 +432,7 @@ export class PublishAssistant {
    * 当前页面不在资源库中时也照常落库，同行域名即取此输入框，空则回落会话 refDomain）。
    */
   async onDecision(decision, domain, expectedTabId = null) {
+    if (decision !== 'skip') return { ok: false, error: '插件不代替用户点击网页提交按钮' };
     const tab = await this.activeTab();
     if (expectedTabId != null && tab?.id !== expectedTabId)
       return { ok: false, error: '当前标签页已切换，操作已取消' };
@@ -519,18 +521,18 @@ export class PublishAssistant {
   }
 
   /** 助手页「标记为无效资源」：把 analysis 表中当前激活标签页 url 的记录全部停用（enabled=false，数据保留）。不要求绑定会话，只认当前页面 */
-  async markInvalid() {
+  async markInvalid(expectedTabId, expectedUrl) {
     const tab = await this.activeTab();
-    if (!tab) {
-      return { ok: false, error: '当前没有可操作的网页标签页' };
-    }
+    if (!tab) return { ok: false, error: '当前没有可操作的网页标签页' };
+    if ((expectedTabId != null && tab.id !== expectedTabId) || (expectedUrl && tab.url !== expectedUrl))
+      return { ok: false, error: '当前网页已切换，请重新确认要停用的资源' };
     const url = tab.url;
     try {
       const rows = await idbGetAll('analysis');
       const dirty = rows
         .filter((r) => r && r.url === url && r.enabled !== false)
         .map((r) => ({ ...r, enabled: false }));
-      if (!dirty.length) return { ok: false, error: 'analysis 表中没有该页面的资源记录（或已停用）' };
+      if (!dirty.length) return { ok: false, error: '当前网页未在资源库中，或已停用；请先确认网页地址' };
       await idbPutAll('analysis', dirty);
       addLog('publish', `已标记为无效资源（enabled=false，共 ${dirty.length} 条）`, 'info', url);
       const rt = getState().publishRuntime;
@@ -540,7 +542,7 @@ export class PublishAssistant {
       } else {
         await this.notify(['logs']);
       }
-      return { ok: true };
+      return { ok: true, url, updated: dirty.length };
     } catch (e) {
       addLog('publish', `标记无效资源失败：${e.message}`, 'error', url);
       return { ok: false, error: e.message };
@@ -552,30 +554,41 @@ export class PublishAssistant {
    * 用于人工确认「这个页面以前发过了」的防重复。目标地址取「当前任务」（缺省回落设置里的身份网址），
    * 同行域名 = 面板「定位同行网站」输入框的值，空则回落会话 refDomain；已有同主键记录则拒绝覆盖。
    */
-  async markAsPublished(domain) {
+  async markAsPublished(domain, { resourceUrl, expectedTabId, expectedTargetUrl, requirePrepared = false } = {}) {
     const tab = await this.activeTab();
-    if (!tab) {
-      return { ok: false, error: '当前没有可操作的网页标签页' };
-    }
-    const url = tab.url;
+    if (!tab) return { ok: false, error: '当前没有可操作的网页标签页' };
+    if (expectedTabId != null && tab.id !== expectedTabId)
+      return { ok: false, error: '当前标签页已切换，未记录发布' };
     const cfg = this.taskConfig();
-    if (!cfg.targetUrl) {
-      return { ok: false, error: '当前任务未配置目标地址（且设置里的身份网址为空），无法归档发布记录' };
-    }
+    if (expectedTargetUrl != null && cfg.targetUrl !== expectedTargetUrl)
+      return { ok: false, error: '当前项目目标地址已改变，未记录发布' };
+    if (!cfg.targetUrl) return { ok: false, error: '当前任务未配置目标地址，无法归档发布记录' };
+    const rt = getState().publishRuntime;
+    // 连续模式可能已跳到提交结果页：只允许登记当前会话绑定的原始资源页。
+    // 若 URL 仍停在候选页，也允许用户亲自完成提交后再登记。
+    const url = resourceUrl || tab.url;
+    if (!/^https?:\/\//i.test(url) || (requirePrepared && (rt?.resourceUrl !== url || rt.stage !== 'awaiting_review'))
+      || (resourceUrl && !requirePrepared && rt?.resourceUrl !== resourceUrl && tab.url !== resourceUrl))
+      return { ok: false, error: '无法确认原资源页正在等待人工确认，请停止连续准备并核对后再记录' };
+    // 网页点提交后若跳到了另一页，确认必须来自同一个专用标签；不接受用其他网页冒充结果页。
+    if (requirePrepared && rt.tabId !== tab.id)
+      return { ok: false, error: '原资源页所在标签已切换，未记录发布' };
     try {
-      if (await idbGet('published', [url, cfg.targetUrl]).catch(() => null)) {
+      if (await idbGet('published', [url, cfg.targetUrl]))
         return { ok: false, error: '该页面与当前目标地址已有发布记录' };
-      }
-      const rt = getState().publishRuntime;
-      const refDomain = (domain || '').trim() || (rt && rt.refDomain) || '';
-      await this.markPublished(url, cfg.targetUrl, cfg.name, refDomain, 'manual', '人工标注为已发过');
-      addLog('publish', '已标注为已发过（记入 published 表）', 'info', url);
+      const refDomain = (domain || '').trim() || (rt && rt.resourceUrl === url ? rt.refDomain : '') || '';
+      await idbPut('published', { url, targetUrl: cfg.targetUrl, targetDomain: refDomain,
+        taskName: cfg.name || '', publishedAt: fmtDateTime(), status: 'manual', failReason: '人工核对网页结果后确认' });
+      // 人工确认只记历史，不暗示插件已验证网页成功；供备注与项目进度使用。
+      getState().lastPublish = { url, targetUrl: cfg.targetUrl, taskName: cfg.name,
+        publishedAt: fmtDateTime(), status: 'manual', note: '' };
       if (rt && rt.resourceUrl === url) {
+        rt.stage = 'awaiting_steps';
+        rt.manual = { ...(rt.manual || {}), comment: null, translation: '', identity: null };
         rt.uiStatus = { key: 'asstPublishedMarked' };
-        await this.notify(['publishRuntime', 'logs']);
-      } else {
-        await this.notify(['logs']);
       }
+      addLog('publish', '人工核对网页结果后标注为已发过（不触发网页提交）', 'info', url);
+      await this.notify(['lastPublish', 'publishRuntime', 'logs']);
       return { ok: true };
     } catch (e) {
       addLog('publish', `标注为已发过失败：${e.message}`, 'error', url);
@@ -645,14 +658,25 @@ export class PublishAssistant {
    * 口径与资源库一致：analysis 表命中结论（ready/captcha）且启用，且 published 表中
    * 对当前任务目标地址无记录；ready 优先于 captcha，同档按命中时间新→旧。
    */
-  /** 资源库「立即发布」：当前激活标签页导航到指定资源，并记下该资源来自的同行域名（供 bind 使用） */
+  /** 资源页选中一条：不覆盖当前标签（可能是插件页面/用户正在看的网页），在新标签打开候选页。 */
+  async openResource(url, refDomain) {
+    if (!/^https?:\/\//i.test(url || '')) return { ok: false, error: '资源网址无效' };
+    this.pendingRef = { url, domain: refDomain || '' };
+    const tab = await chrome.tabs.create({ url, active: true });
+    addLog('publish', '已在新标签页打开候选资源', 'info', url);
+    await this.notify(['logs']);
+    return { ok: true, url, tabId: tab.id };
+  }
+
+  /** 连续准备只导航自己的标签；该标签暂时不在前台时先暂停，不覆盖其它标签。 */
   async navigateTo(url, refDomain, expectedTabId = null) {
     const tab = await this.activeTab();
     if (!tab || (expectedTabId != null && tab.id !== expectedTabId))
       return { ok: false, error: '当前标签页已切换，导航已取消' };
+    if (!/^https?:\/\//i.test(url || '')) return { ok: false, error: '资源网址无效' };
     this.pendingRef = { url, domain: refDomain || '' };
     await chrome.tabs.update(tab.id, { url });
-    addLog('publish', '立即发布：已在当前标签页打开资源', 'info', url);
+    addLog('publish', '已在当前标签页打开资源', 'info', url);
     await this.notify(['logs']);
     return { ok: true, url };
   }
@@ -661,8 +685,12 @@ export class PublishAssistant {
   async batchCandidates() {
     const target = this.taskConfig().targetUrl;
     if (!/^https?:\/\//i.test(target)) return { ok: false, error: '请先在「当前任务」填写有效的目标网址' };
-    const [analysis, published] = await Promise.all([idbGetAll('analysis'), idbGetAll('published')]);
+    const [analysis, published, skips] = await Promise.all([
+      idbGetAll('analysis'), idbGetAll('published'), idbGetAll('projectSkips'),
+    ]);
+    const skipped = new Set(skips.filter((r) => projectId(r.targetUrl) === projectId(target)).map((r) => r.url));
     return { ok: true, resources: selectPublishCandidates(analysis, published, target)
+      .filter((r) => !skipped.has(r.url))
       .map((r) => ({ url: r.url, targetDomain: r.targetDomain || '', type: r.type || 'blog_comment' })) };
   }
 

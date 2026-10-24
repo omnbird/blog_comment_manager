@@ -1,5 +1,6 @@
 /**
- * 设置页：读写 chrome.storage.local 的 bcm_store.settings，改动即保存。
+ * 设置页：从 chrome.storage.local 读取，改动经后台 setSettings 保存。
+ * 每个 AI 服务商保留各自 Key/模型，切换不覆盖另一边配置。
  */
 import { DEFAULT_SETTINGS } from '../lib/config.js';
 import { setLanguage, t, applyI18n } from '../lib/i18n.js';
@@ -9,6 +10,7 @@ const $ = (sel) => document.querySelector(sel);
 
 let settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
 let saveTimer = null;
+let saving = Promise.resolve();
 
 function readStore() {
   return chrome.storage.local.get(STORAGE_KEY).then((data) => data[STORAGE_KEY] || {});
@@ -20,27 +22,31 @@ function readStore() {
  */
 function saveSettings() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
+  // 立即复制输入快照，避免已有 debounce 定时器被取消后丢失正在编辑的密钥。
+  const patch = {
+    aiProvider: settings.aiProvider,
+    openrouterKey: settings.openrouterKey, zhipuKey: settings.zhipuKey,
+    models: { ...settings.models }, zhipuModels: { ...settings.zhipuModels },
+    identity: { ...settings.identity }, language: settings.language,
+    summaryLang: settings.summaryLang, aiTimeoutMs: settings.aiTimeoutMs,
+  };
+  saveTimer = setTimeout(() => {
+    // 同一时刻的完整配置串行送后台；旧保存不会反向覆盖新选择。
     const flash = $('#saved-flash');
-    try {
-      await chrome.runtime.sendMessage({
-        type: 'setSettings',
-        patch: {
-          openrouterKey: settings.openrouterKey,
-          models: settings.models,
-          identity: settings.identity,
-          language: settings.language,
-          summaryLang: settings.summaryLang,
-          aiTimeoutMs: settings.aiTimeoutMs,
-        },
-      });
-      flash.classList.add('show');
-      setTimeout(() => flash.classList.remove('show'), 1200);
-    } catch (e) {
-      flash.textContent = e.message;
-      flash.classList.add('show', 'err');
-      setTimeout(() => { flash.classList.remove('show', 'err'); flash.textContent = '已保存'; }, 2500);
-    }
+    saving = saving.catch(() => {}).then(async () => {
+      try {
+        const result = await chrome.runtime.sendMessage({ type: 'setSettings', patch });
+        if (!result?.ok) throw new Error(result?.error || '设置保存失败');
+        flash.textContent = t('saved');
+        flash.classList.remove('err');
+        flash.classList.add('show');
+        setTimeout(() => flash.classList.remove('show'), 1200);
+      } catch (e) {
+        flash.textContent = e.message;
+        flash.classList.add('show', 'err');
+        setTimeout(() => flash.classList.remove('show', 'err'), 2500);
+      }
+    });
   }, 500);
 }
 
@@ -57,6 +63,7 @@ async function init() {
     ...JSON.parse(JSON.stringify(DEFAULT_SETTINGS)),
     ...(store.settings || {}),
     models: { ...DEFAULT_SETTINGS.models, ...(store.settings?.models || {}) },
+    zhipuModels: { ...DEFAULT_SETTINGS.zhipuModels, ...(store.settings?.zhipuModels || {}) },
     identity: { ...DEFAULT_SETTINGS.identity, ...(store.settings?.identity || {}) },
   };
 
@@ -64,16 +71,39 @@ async function init() {
   $('#lang-select').value = settings.language;
   applyI18n();
 
-  // API Key
+  // 当前服务商独立显示 Key/四模型，切换前先保存当前输入，旧版配置不迁移、不清空。
+  const roles = { discover: '#model-discover', classify: '#model-classify', formDetect: '#model-formdetect', commentGen: '#model-commentgen' };
+  const modelsFor = (provider) => provider === 'zhipu' ? settings.zhipuModels : settings.models;
+  const drawProvider = () => {
+    if (!['openrouter', 'zhipu'].includes(settings.aiProvider)) settings.aiProvider = 'openrouter';
+    const zhipu = settings.aiProvider === 'zhipu';
+    $('#ai-provider').value = settings.aiProvider;
+    $('#openrouter-key-row').hidden = zhipu;
+    $('#zhipu-key-row').hidden = !zhipu;
+    for (const [role, selector] of Object.entries(roles)) $(selector).value = modelsFor(settings.aiProvider)[role] || '';
+    $('#test-result').textContent = '';
+  };
   bindField('#api-key', () => settings.openrouterKey, (v) => (settings.openrouterKey = v.trim()));
+  bindField('#zhipu-key', () => settings.zhipuKey, (v) => (settings.zhipuKey = v.trim()));
+  $('#ai-provider').addEventListener('change', (e) => {
+    settings.aiProvider = e.target.value;
+    drawProvider();
+    saveSettings();
+  });
+  for (const [role, selector] of Object.entries(roles)) {
+    $(selector).addEventListener('input', (e) => { modelsFor(settings.aiProvider)[role] = e.target.value.trim(); saveSettings(); });
+  }
+  drawProvider();
   $('#btn-test').addEventListener('click', async () => {
-    const key = $('#api-key').value.trim();
+    const provider = settings.aiProvider;
+    const key = (provider === 'zhipu' ? settings.zhipuKey : settings.openrouterKey).trim();
     const out = $('#test-result');
     if (!key) { out.textContent = t('testFail'); out.className = 'hint err'; return; }
     out.textContent = '...';
     out.className = 'hint';
     try {
-      const res = await chrome.runtime.sendMessage({ type: 'testKey', key });
+      const res = await chrome.runtime.sendMessage({ type: 'testKey', key, provider, model: modelsFor(provider).classify });
+      if (settings.aiProvider !== provider) return; // 测试期间切换服务商，不显示上一家的结果
       if (res && res.ok) {
         const extra = res.limit != null ? ` (usage ${res.usage ?? '-'}/${res.limit})` : res.usage != null ? ` (used $${res.usage})` : '';
         out.textContent = t('testOk') + extra;
@@ -83,16 +113,11 @@ async function init() {
         out.className = 'hint err';
       }
     } catch (e) {
+      if (settings.aiProvider !== provider) return;
       out.textContent = `${t('testFail')} ${e.message}`;
       out.className = 'hint err';
     }
   });
-
-  // 四个模型
-  bindField('#model-discover', () => settings.models.discover, (v) => (settings.models.discover = v.trim()));
-  bindField('#model-classify', () => settings.models.classify, (v) => (settings.models.classify = v.trim()));
-  bindField('#model-formdetect', () => settings.models.formDetect, (v) => (settings.models.formDetect = v.trim()));
-  bindField('#model-commentgen', () => settings.models.commentGen, (v) => (settings.models.commentGen = v.trim()));
 
   // 发布身份
   bindField('#id-name', () => settings.identity.name, (v) => (settings.identity.name = v));

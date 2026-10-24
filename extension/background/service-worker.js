@@ -6,9 +6,11 @@ import {
 } from '../lib/storage.js';
 import { backlinksCsv, sleep } from '../lib/util.js';
 import { idbGet, idbGetDomain, idbGetAll, idbPut, idbPutAll, idbDelete } from '../lib/idb.js';
+import { projectId, projectEditTarget, projectProgress } from '../lib/projects.js';
 import { CollectController } from './collect.js';
 import { PublishAssistant } from './publish.js';
 import { testKey } from '../lib/openrouter.js';
+import { aiHasKey, activeAiProvider } from '../lib/ai-provider.js';
 
 const ALARM_TICK = 'bcm-tick';
 
@@ -37,17 +39,19 @@ function taskTargetUrl(st = getState()) {
 /** 「已发布」按当前任务判定：published 表中存在 [url, 当前任务目标地址] 记录才算已发布 */
 function publishedUrlSet(published, st) {
   const target = taskTargetUrl(st);
-  return new Set(published.filter((r) => r && r.targetUrl === target).map((r) => r.url));
+  return new Set(published.filter((r) => r && target && projectId(r.targetUrl) === projectId(target)).map((r) => r.url));
 }
 
 async function snapshot() {
   const st = getState();
   // 可用资源 = analysis 表命中结论的记录（不经内存态）；同一 url 可能被多个目标域名收集到，按 url 去重合并：
   // 任一记录停用即停用，对当前任务目标地址发布过即标 published
-  const [analysis, published, seeds] = await Promise.all([
+  const [analysis, published, seeds, projects, skips] = await Promise.all([
     idbGetAll('analysis').catch(() => []),
     idbGetAll('published').catch(() => []),
     idbGetAll('seeds').catch(() => []),
+    idbGetAll('projects').catch(() => []),
+    idbGetAll('projectSkips').catch(() => []),
   ]);
   const publishedUrls = publishedUrlSet(published, st);
   const hits = analysis
@@ -89,6 +93,7 @@ async function snapshot() {
     },
     // 助手页顶部「当前任务」配置（目标地址/网站介绍/主关键词）
     assistantTask: { ...st.assistantTask },
+    projects: projectProgress(projects, published, analysis, skips),
     // 助手页（对当前激活标签页的人工交互）所需的全部数据随快照下发：uiStatus.key 由面板经
     // i18n 翻译，动态错误文本用 uiStatus.text；manual 里 name/email 从 identity 展开。
     // 面板按 publish.resourceUrl 与当前激活标签页 URL 是否一致决定字段区与 Submit/Skip 是否生效
@@ -104,6 +109,7 @@ async function snapshot() {
             return {
               sumTitle: m.sumTitle || '', summary: m.summary || '', artLang: m.artLang || '',
               comment: m.comment || '', translation: m.translation || '',
+              formDetected: !!m.form, formKind: m.formKind || '',
               name: id.name || '', email: id.email || '',
             };
           })(),
@@ -118,7 +124,8 @@ async function snapshot() {
     logs: st.logs.slice(-200).reverse(),
     settings: {
       language: st.settings.language,
-      hasKey: !!st.settings.openrouterKey,
+      hasKey: aiHasKey(st.settings),
+      aiProvider: activeAiProvider(st.settings),
       pageDelayMinMs: st.settings.pageDelayMinMs,
       pageDelayMaxMs: st.settings.pageDelayMaxMs,
       minAscore: st.settings.minAscore,
@@ -250,6 +257,54 @@ async function handleMessage(msg, sender) {
       return { ok: true, seeds: rows.slice(0, 30) };
     }
 
+    // ---- 项目：配置独立持久化；进度从 published 历史按目标网址实时计算，不另存计数 ----
+    case 'saveProject': {
+      const id = projectId(msg.targetUrl);
+      if (!id) return { ok: false, error: '请填写有效的 http(s) 目标网址' };
+      const previous = await idbGet('projects', id);
+      const row = { id, name: (msg.name || '').trim() || new URL(id).hostname,
+        targetUrl: id, siteIntro: (msg.siteIntro || '').trim(), mainKeyword: (msg.mainKeyword || '').trim(),
+        mode: previous?.mode || 'single', updatedAt: Date.now() };
+      await idbPut('projects', row);
+      getState().assistantTask = { name: row.name, targetUrl: row.targetUrl, siteIntro: row.siteIntro, mainKeyword: row.mainKeyword };
+      await save('assistantTask');
+      broadcast();
+      return { ok: true, snapshot: await snapshot() };
+    }
+
+    case 'updateProject': {
+      const id = projectId(msg.id);
+      const old = id ? await idbGet('projects', id) : null;
+      if (!old) return { ok: false, error: '项目不存在' };
+      if (!projectEditTarget(id, msg.targetUrl)) return { ok: false, error: '项目目标网址不可修改；新网址请新建项目，旧发布记录会保留' };
+      const row = { ...old, name: (msg.name || '').trim() || new URL(id).hostname,
+        siteIntro: (msg.siteIntro || '').trim(), mainKeyword: (msg.mainKeyword || '').trim(), updatedAt: Date.now() };
+      await idbPut('projects', row);
+      getState().assistantTask = { name: row.name, targetUrl: row.targetUrl,
+        siteIntro: row.siteIntro, mainKeyword: row.mainKeyword };
+      await save('assistantTask');
+      broadcast();
+      return { ok: true, snapshot: await snapshot() };
+    }
+
+    case 'setProjectMode': {
+      const id = projectId(msg.id);
+      const row = id ? await idbGet('projects', id) : null;
+      if (!row || !['single', 'sequence'].includes(msg.mode)) return { ok: false, error: '项目或工作方式无效' };
+      await idbPut('projects', { ...row, mode: msg.mode });
+      return { ok: true };
+    }
+
+    case 'selectProject': {
+      const row = await idbGet('projects', projectId(msg.id));
+      if (!row) return { ok: false, error: '项目不存在' };
+      getState().assistantTask = { name: row.name, targetUrl: row.targetUrl,
+        siteIntro: row.siteIntro || '', mainKeyword: row.mainKeyword || '' };
+      await save('assistantTask');
+      broadcast();
+      return { ok: true, snapshot: await snapshot() };
+    }
+
     // ---- 助手页「当前任务」配置（生成的评论内嵌链接吃这里的 targetUrl/siteIntro/mainKeyword）----
     case 'setAssistantTask': {
       getState().assistantTask = {
@@ -338,14 +393,19 @@ async function handleMessage(msg, sender) {
         .map((r) => ({ ...r, enabled }));
       // 一条都没匹配到通常是 key 对不上（主键不一致），打印请求 key 与库存样本对比
       if (!dirty.length && keys.length) {
+        if (!rows.some((r) => r && want.has(`${r.targetDomain} ${r.url}`)))
+          return { ok: false, error: '资源已不存在，请刷新资源列表' };
         const sample = rows.filter((r) => r && r.url).slice(0, 3)
           .map((r) => `[${r.targetDomain}, ${r.url}]`).join(' | ');
         addLog('system', `资源启停未匹配到待更新记录：请求 key=${[...want].join(' | ')}；analysis 共 ${rows.length} 条，样本：${sample || '(空)'}`,
           'warn', keys[0] && keys[0][1]);
       }
       if (dirty.length) {
-        await idbPutAll('analysis', dirty).catch((e) =>
-          addLog('system', `资源启用状态写入失败：${e.message}`, 'warn'));
+        try { await idbPutAll('analysis', dirty); }
+        catch (e) {
+          addLog('system', `资源启用状态写入失败：${e.message}`, 'error');
+          return { ok: false, error: `资源启停写入失败：${e.message}` };
+        }
         // 回读第一条校验落库结果
         const [d, u] = keys[0] || [];
         const back = d ? await idbGet('analysis', [d, u]).catch(() => null) : null;
@@ -432,7 +492,15 @@ async function handleMessage(msg, sender) {
       if (patch.language) st.settings.language = patch.language === 'en' ? 'en' : 'zh';
       if (patch.summaryLang) st.settings.summaryLang = patch.summaryLang === 'en' ? 'en' : 'zh';
       if (typeof patch.logEnabled === 'boolean') st.settings.logEnabled = patch.logEnabled;
+      if (typeof patch.aiProvider === 'string' && ['openrouter', 'zhipu'].includes(patch.aiProvider))
+        st.settings.aiProvider = patch.aiProvider;
       if (typeof patch.openrouterKey === 'string') st.settings.openrouterKey = patch.openrouterKey.trim();
+      if (typeof patch.zhipuKey === 'string') st.settings.zhipuKey = patch.zhipuKey.trim();
+      if (patch.zhipuModels && typeof patch.zhipuModels === 'object') {
+        for (const k of Object.keys(st.settings.zhipuModels)) {
+          if (typeof patch.zhipuModels[k] === 'string') st.settings.zhipuModels[k] = patch.zhipuModels[k].trim();
+        }
+      }
       if (patch.models && typeof patch.models === 'object') {
         for (const k of Object.keys(st.settings.models)) {
           if (typeof patch.models[k] === 'string') st.settings.models[k] = patch.models[k].trim();
@@ -466,7 +534,7 @@ async function handleMessage(msg, sender) {
     }
 
     case 'testKey':
-      return await testKey(msg.key || '');
+      return await testKey(msg.key || '', msg.provider || 'openrouter', msg.model || '');
 
     // ---- 内容脚本上报 ----
     // 收集数据集导出（侧边栏下载 CSV）：以 IndexedDB 按目标域名读取，跨收集轮次累积
@@ -478,20 +546,28 @@ async function handleMessage(msg, sender) {
     }
 
     case 'pub:decision': {
-      // 助手页 Submit / Skip：操作对象 = 当前激活标签页（须与 publishRuntime 绑定页面一致）；
-      // domain = 面板「定位同行网站」输入框的同行域名，Submit 成功时随 published 记录落库
-      return await publish.onDecision(msg.decision, msg.domain, msg.expectedTabId);
+      // 页面提交一律由用户在网站亲自操作；此消息只允许跳过，不记账。
+      if (msg.decision !== 'skip') return { ok: false, error: '插件不代替用户点击网页提交按钮' };
+      return await publish.onDecision('skip', msg.domain, msg.expectedTabId);
     }
 
     case 'pub:markInvalid': {
       // 助手页「标记为无效资源」：analysis 表该 url 的记录 enabled=false（数据保留）
-      return await publish.markInvalid();
+      const result = await publish.markInvalid(msg.expectedTabId, msg.expectedUrl);
+      if (result.ok) {
+        await broadcast();
+        return { ...result, snapshot: await snapshot() };
+      }
+      return result;
     }
 
     case 'pub:markPublished': {
       // 助手页「标注为已发过」：往 published 表补一条记录（主键 [url, 当前任务目标地址]）；
       // domain = 面板「定位同行网站」输入框的同行域名（空则回落会话 refDomain）
-      return await publish.markAsPublished(msg.domain);
+      return await publish.markAsPublished(msg.domain, {
+        resourceUrl: msg.resourceUrl, expectedTabId: msg.expectedTabId, expectedTargetUrl: msg.expectedTargetUrl,
+        requirePrepared: msg.requirePrepared,
+      });
     }
 
     case 'pub:addResource': {
@@ -501,7 +577,7 @@ async function handleMessage(msg, sender) {
     }
 
     case 'pub:note': {
-      // 助手页「备注」：给上一次 Submit 成功的发布（lastPublish）打标记，不要求当前标签页绑定
+      // 助手页「备注」：给上一次人工确认的发布（lastPublish）打标记，不要求当前标签页绑定
       return await publish.saveNote(msg.comment);
     }
 
@@ -510,8 +586,13 @@ async function handleMessage(msg, sender) {
       return await publish.onStep(msg.step, msg.expectedTabId);
     }
 
+    case 'pub:openResource': {
+      // 资源页选中一条：在新标签页打开，不要求原标签页是普通网页
+      return await publish.openResource(msg.url, msg.refDomain);
+    }
+
     case 'pub:navigate': {
-      // 资源库「立即发布」：当前激活标签页导航到该资源（同行域名随消息带上，bind 时优先使用）
+      // 批量准备：在已打开的网页标签页逐条导航（同行域名随消息带上）
       return await publish.navigateTo(msg.url, msg.refDomain, msg.expectedTabId);
     }
 
@@ -520,8 +601,18 @@ async function handleMessage(msg, sender) {
       return await publish.pickNext();
     }
 
+    case 'project:skip': {
+      // 跳过只存项目进度，不写 published；按原资源 URL 而非提交结果页归档。
+      const id = projectId(msg.targetUrl);
+      if (!id || projectId(getState().assistantTask.targetUrl) !== id || !/^https?:\/\//i.test(msg.url || ''))
+        return { ok: false, error: '项目或资源地址不匹配，未记录跳过' };
+      await idbPut('projectSkips', { targetUrl: id, url: msg.url, skippedAt: Date.now() });
+      broadcast();
+      return { ok: true, snapshot: await snapshot() };
+    }
+
     case 'getBatchQueue':
-      // 批量仅准备一条后等人工 Submit/Skip；这里仅读取候选清单，不提交任何评论
+      // 连续准备仅逐条填表，等待人工在网页提交并核对/跳过；这里仅读候选清单
       return await publish.batchCandidates();
 
     default:

@@ -9,19 +9,34 @@
   <div class="wrap">
     <h1 data-i18n="optionsTitle">博客评论外链管理器 - 设置</h1>
 
-    <!-- 卡片一：API Key -->
+    <!-- 每个服务商独立保存密钥和模型；旧版 OpenRouter 配置原样保留 -->
     <section class="card">
-      <h2 data-i18n="apiCardTitle">OpenRouter API Key</h2>
-      <div class="row">
-        <input type="password" id="api-key" data-i18n-ph="apiKeyPh" placeholder="sk-or-v1-..." spellcheck="false" autocomplete="off" />
-        <button id="btn-test" class="btn btn-primary" data-i18n="testConn">测试连接</button>
+      <h2 data-i18n="apiCardTitle">AI 服务商与密钥</h2>
+      <div class="form-row">
+        <label for="ai-provider" data-i18n="aiProviderLabel">当前使用的 AI 服务商</label>
+        <select id="ai-provider">
+          <option value="openrouter" data-i18n="aiProviderOpenRouter">OpenRouter（聚合平台）</option>
+          <option value="zhipu" data-i18n="aiProviderZhipu">智谱官方直连（GLM）</option>
+        </select>
+        <p class="desc" data-i18n="aiProviderHint">切换服务商不会删除另一边的 Key 或模型配置。</p>
       </div>
-      <div class="hint" id="test-result"></div>
+      <div class="form-row" id="openrouter-key-row">
+        <label for="api-key" data-i18n="aiOpenRouterKeyLabel">OpenRouter API Key</label>
+        <input type="password" id="api-key" data-i18n-ph="apiKeyPh" placeholder="sk-or-v1-..." spellcheck="false" autocomplete="off" />
+      </div>
+      <div class="form-row" id="zhipu-key-row" hidden>
+        <label for="zhipu-key" data-i18n="aiZhipuKeyLabel">智谱 API Key</label>
+        <input type="password" id="zhipu-key" data-i18n-ph="aiZhipuKeyPh" placeholder="填写智谱开放平台 API Key" spellcheck="false" autocomplete="off" />
+      </div>
+      <button id="btn-test" type="button" class="btn btn-primary" data-i18n="testConn">测试连接</button>
+      <div class="hint" id="test-result" role="status" aria-live="polite"></div>
+      <p class="desc" data-i18n="aiKeyHint">密钥只保存在当前浏览器本地；智谱测试会产生少量 token 费用。</p>
     </section>
 
     <!-- 卡片二：模型配置 -->
     <section class="card">
       <h2 data-i18n="modelsCardTitle">模型配置</h2>
+      <p class="desc" data-i18n="aiModelsHint">以下模型只属于当前服务商，切换后会显示另一边保存的模型名。</p>
       <div class="form-row">
         <label data-i18n="model_discover">链接发现模型</label>
         <div class="desc" data-i18n="model_discover_desc"></div>

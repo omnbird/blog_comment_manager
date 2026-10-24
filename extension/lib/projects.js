@@ -1,0 +1,32 @@
+/**
+ * 发布项目：项目配置与发布历史分开保存；项目 ID 为目标网址的规范化形式，
+ * 历史仍按原来的 [资源 URL, 目标网址] 索引，切换项目不删除也不重置历史。
+ */
+export function projectId(url) {
+  try {
+    const parsed = new URL(String(url || '').trim());
+    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+    parsed.hash = '';
+    return parsed.href.replace(/\/$/, '');
+  } catch { return ''; }
+}
+
+/** 保存后的目标网址不能随编辑悄悄改掉；改网址等于新项目，旧记录继续留在旧项目。 */
+export function projectEditTarget(savedId, targetUrl) {
+  const next = projectId(targetUrl);
+  return next && next === savedId ? next : '';
+}
+
+export function projectProgress(projects, published, analysis, skips = []) {
+  const disabled = new Set((analysis || []).filter((r) => r?.url && r.enabled === false).map((r) => r.url));
+  const available = new Set((analysis || []).filter((r) => r?.url && ['ready', 'captcha'].includes(r.status)
+    && !disabled.has(r.url)).map((r) => r.url));
+  return (projects || []).map((p) => {
+    const done = new Set((published || []).filter((r) => projectId(r?.targetUrl) === p.id)
+      .map((r) => r.url));
+    const skipped = new Set((skips || []).filter((r) => projectId(r?.targetUrl) === p.id && !done.has(r.url))
+      .map((r) => r.url));
+    return { ...p, confirmed: done.size, skipped: skipped.size,
+      remaining: [...available].filter((url) => !done.has(url) && !skipped.has(url)).length };
+  });
+}

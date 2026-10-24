@@ -63,6 +63,30 @@ before(async () => {
   ]);
 });
 
+test('AI 设置：切换智谱后快照只暴露是否有当前 Key，旧 OpenRouter 配置保留', async () => {
+  const st = getState();
+  let res = await sendMsg({ type: 'setSettings', patch: { aiProvider: 'zhipu', openrouterKey: 'or-key', zhipuKey: '',
+    zhipuModels: { classify: 'glm-5.3-flash' } } });
+  assert.equal(res.snapshot.settings.hasKey, false);
+  assert.equal(res.snapshot.settings.aiProvider, 'zhipu');
+  assert.equal(JSON.stringify(res.snapshot).includes('or-key'), false);
+  res = await sendMsg({ type: 'setSettings', patch: { zhipuKey: 'zhipu-secret' } });
+  assert.equal(res.snapshot.settings.hasKey, true);
+  assert.equal(JSON.stringify(res.snapshot).includes('zhipu-secret'), false);
+  res = await sendMsg({ type: 'setSettings', patch: { aiProvider: 'openrouter' } });
+  assert.equal(res.snapshot.settings.hasKey, true);
+  assert.equal(st.settings.openrouterKey, 'or-key');
+  assert.equal(st.settings.zhipuKey, 'zhipu-secret');
+  st.settings.openrouterKey = '';
+  st.settings.zhipuKey = '';
+});
+
+test('后台禁止扩展代点网页 Submit（仅人工核对记账或跳过）', async () => {
+  const res = await sendMsg({ type: 'pub:decision', decision: 'submit' });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /不代替用户点击/);
+});
+
 test('getSnapshot：空闲时按 IndexedDB 口径刷新四个统计', async () => {
   const res = await sendMsg({ type: 'getSnapshot' });
   assert.equal(res.ok, true);
@@ -206,7 +230,7 @@ test('getSnapshot：publish 携带助手页所需的扩展字段（refDomain/uiS
   assert.deepEqual(p.manual, {
     sumTitle: '标题', summary: '摘要', artLang: '中文',
     comment: '评论内容', translation: '译文',
-    name: 'Nick', email: 'nick@x.com',
+    formDetected: false, formKind: '', name: 'Nick', email: 'nick@x.com',
   });
   assert.equal(typeof res.snapshot.settings.aiTimeoutMs, 'number'); // 助手页步骤按钮看门狗用
   // publishRuntime 为 null 时 publish 为 null（现有行为）
@@ -227,6 +251,48 @@ test('setAssistantTask：保存助手页「当前任务」配置并随快照下�
   // 持久化：重新 getSnapshot 仍在
   const res2 = await sendMsg({ type: 'getSnapshot' });
   assert.equal(res2.snapshot.assistantTask.targetUrl, 'https://www.canva.com/');
+});
+
+test('项目：保存两站并跨天切换，进度来自 published 历史，切换不清空已发记录', async () => {
+  assert.equal((await sendMsg({ type: 'saveProject', name: '站点A', targetUrl: 'https://a.example/' })).ok, true);
+  assert.equal((await sendMsg({ type: 'saveProject', name: '站点B', targetUrl: 'https://b.example/' })).ok, true);
+  await idbPutAll('published', [{ url: 'https://a.com/1', targetUrl: 'https://a.example/', status: 'ok' },
+    { url: 'https://a.com/2', targetUrl: 'https://b.example', status: 'pending' }]);
+  assert.equal((await sendMsg({ type: 'setProjectMode', id: 'https://a.example', mode: 'sequence' })).ok, true);
+  const selected = await sendMsg({ type: 'selectProject', id: 'https://a.example' });
+  assert.equal(selected.snapshot.projects.find((p) => p.id === 'https://a.example').mode, 'sequence');
+  assert.equal(selected.snapshot.assistantTask.targetUrl, 'https://a.example');
+  assert.equal(selected.snapshot.resources.find((r) => r.url === 'https://a.com/1').published, true);
+  assert.equal(selected.snapshot.resources.find((r) => r.url === 'https://a.com/2').published, false);
+  assert.deepEqual(selected.snapshot.projects.map((p) => [p.name, p.confirmed]), [['站点A', 1], ['站点B', 1]]);
+  const other = await sendMsg({ type: 'selectProject', id: 'https://b.example' });
+  assert.equal(other.snapshot.resources.find((r) => r.url === 'https://a.com/2').published, true);
+  assert.equal(other.snapshot.resources.find((r) => r.url === 'https://a.com/1').published, false);
+  assert.equal((await idbGetAll('published')).length >= 2, true);
+});
+
+test('重新打开项目：跳过只记本项目进度，重取快照仍保留，且不伪造已发', async () => {
+  await sendMsg({ type: 'selectProject', id: 'https://a.example' });
+  const skipped = await sendMsg({ type: 'project:skip', targetUrl: 'https://a.example/', url: 'https://a.com/2' });
+  assert.equal(skipped.ok, true);
+  assert.equal((await sendMsg({ type: 'project:skip', targetUrl: 'https://b.example', url: 'https://a.com/1' })).ok, false);
+  const again = await sendMsg({ type: 'selectProject', id: 'https://a.example' });
+  const row = again.snapshot.projects.find((p) => p.id === 'https://a.example');
+  assert.equal(row.skipped, 1);
+  assert.equal(row.confirmed, 1);
+  assert.equal((await idbGetAll('projectSkips')).length, 1);
+  assert.equal((await idbGetAll('published')).some((p) => p.url === 'https://a.com/2' && p.targetUrl === 'https://a.example'), false);
+});
+
+test('修改项目：同目标网址可更新介绍；换目标网址被拒绝，历史不迁移', async () => {
+  const updated = await sendMsg({ type: 'updateProject', id: 'https://a.example',
+    name: '改名后的 A', targetUrl: 'https://a.example/', siteIntro: '新版介绍', mainKeyword: 'new' });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.snapshot.projects.find((p) => p.id === 'https://a.example').siteIntro, '新版介绍');
+  const rejected = await sendMsg({ type: 'updateProject', id: 'https://a.example',
+    name: '误改网址', targetUrl: 'https://b.example' });
+  assert.equal(rejected.ok, false);
+  assert.equal((await sendMsg({ type: 'selectProject', id: 'https://a.example' })).snapshot.assistantTask.name, '改名后的 A');
 });
 
 test('deleteLibraryResource：同时删除 analysis 与 backlinks 记录，资源库剔除该资源', async () => {
