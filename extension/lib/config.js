@@ -35,11 +35,18 @@ export const DEFAULT_SETTINGS = {
 };
 
 export const LIMITS = {
+  publishNavigationProbeMs: 350,
+  publishReadyTimeoutMs: 12000,
+  publishReadyPollMs: 350,
+  publishProbeTimeoutMs: 2000,
   maxQueue: 5000,        // 收集队列上限
   maxSnowballDomains: 20, // 单轮自动滚雪球最多处理的域名数（含根域名）
   maxSeedScan: 200,      // 一次「从资源库提取种子」最多扫描的页面数
   logCap: 300,           // 日志保留条数
   navTimeoutMs: 30000,   // 页面加载超时
+  commentExpandSettleMs: 150, // 已知展开式编辑器聚焦后等待界面更新
+  commentLinkBodyLimit: 200, // 单次仅扫描已加载的评论正文
+  commentLinkAnchorLimit: 100, // 每个正文最多检查的链接数
   formHtmlChunk: 15000,  // 送 AI 识别的表单 HTML 截断长度
   articleTextChunk: 3000,// 送 AI 的正文截断长度
   discoverHtmlChunk: 20000,
@@ -99,11 +106,16 @@ export const ANALYZE_SELECTORS = {
  * 实际发布时优先使用 AI 表单识别的结果，这里只做兜底。
  */
 export const PUBLISH_SELECTORS = {
-  comment: ['#comment', 'textarea[name="comment"]'],
+  comment: ['#comment', 'textarea[name="comment"]', 'textarea', '[contenteditable="true"]', '[contenteditable=""]', '[contenteditable="plaintext-only"]'],
   author: ['#author', 'input[name="author"]'],
   email: ['#email', 'input[name="email"]'],
   website: ['#url', '#website', '#user_url', 'input[name="url"]', 'input[name="website"]', 'input[name="user_url"]', 'input[name="homepage"]', 'input[type="url"]'],
   submit: ['#submit', 'input[type="submit"]', 'button[type="submit"]'],
+  commentExpandOnFocus: ['textarea[aria-label="Enter Comment"]'],
+  submitAction: ['a[onclick]', 'a[href^="javascript:"]', '[role="button"]'],
+  commentScope: ['#IDCommentsNewThread', '#IDCommentReplyDiv'],
+  commentBody: ['.comment-content', '.comment-text', '.comment-body', '#idc-container .idc-c-t', '#disqus_thread .post-message', '.comments .comment-block .comment-content'],
+  commentLinkExclude: ['.comment-author', '[rel~="author"]', '.fn', '[role="button"]', '.comment-meta', '.comment-metadata', '.reply', '.comment-reply-link', '.comment-edit-link', '.avatar', '.comment-footer', '.comment-actions', '.idc-c-h', '.idc-c-f', '.idc-c-b', '.idc-postnav', 'form', '[contenteditable]'],
   saveInfo: ['#wp-comment-cookies-consent', 'input[name="wp-comment-cookies-consent"]'],
   captcha: ['.g-recaptcha', 'iframe[src*="recaptcha"]', '#captcha', '.h-captcha'],
 };

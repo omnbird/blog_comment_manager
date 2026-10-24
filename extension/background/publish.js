@@ -24,7 +24,7 @@
 import { getState, addLog } from '../lib/storage.js';
 import { PUBLISH_SELECTORS, SUBMIT_HINTS, LIMITS } from '../lib/config.js';
 import { idbGet, idbPut, idbPutAll, idbGetAll } from '../lib/idb.js';
-import { fmtDateTime, samePageUrl, classifySubmitResult, sleep, waitTabComplete } from '../lib/util.js';
+import { fmtDateTime, samePageUrl, classifySubmitResult, sleep, waitTabComplete, abortable, resourceAnnotationMap } from '../lib/util.js';
 import { projectId } from '../lib/projects.js';
 import { detectForm, generateComment, generateIdentity, summarizeArticle, translateComment } from '../lib/openrouter.js';
 
@@ -67,9 +67,41 @@ export class PublishAssistant {
     this.notify = notify;
     // 正在执行中的助手页步骤：按「标签页+步骤」去重，避免其它窗口的并发步骤被误报成功
     this.stepBusy = new Set();
+    this.operations = new Map();
+    this.cancelledOperations = new Set();
     // 插件主动导航时记下的「目标 URL → 同行域名」（立即发布/换一个）：bind 时优先用，
     // 页面跳转后 URL 变了也能对上来源；SW 回收会丢，此时靠 bind 里按 URL 查 analysis 兜底
     this.pendingRef = { url: '', domain: '' };
+  }
+
+  async pageState(tabId) {
+    const [result] = await chrome.scripting.executeScript({ target: { tabId }, injectImmediately: true,
+      func: () => ({ url: location.href, title: document.title, loading: document.readyState !== 'complete',
+        ready: !!document.body && (document.body.innerText.trim().length > 80 || !!document.querySelector('textarea, input[type="url"]')) }) });
+    const tab = await chrome.tabs.get(tabId);
+    return { ...result?.result, documentId: result?.documentId || '', tabUrl: tab.url, pendingUrl: tab.pendingUrl || '' };
+  }
+
+  async cancelOperation(operationId, resourceUrl, tabId) {
+    if (operationId) {
+      this.cancelledOperations.add(operationId);
+      if (this.cancelledOperations.size > 1000) this.cancelledOperations.delete(this.cancelledOperations.values().next().value);
+    }
+    for (const [key, operation] of this.operations) {
+      if (operationId && operation.id !== operationId) continue;
+      if (operation.id) this.cancelledOperations.add(operation.id);
+      operation.controller.abort();
+      this.stepBusy.delete(key);
+    }
+    const rt = getState().publishRuntime;
+    if (rt && ((operationId && rt.operationId === operationId)
+      || (resourceUrl && rt.resourceUrl === resourceUrl && rt.tabId === tabId))) {
+      rt.stage = 'awaiting_steps';
+      rt.operationId = '';
+      rt.uiStatus = { text: '准备已停止，可重试或跳过' };
+      await this.notify(['publishRuntime']);
+    }
+    return { ok: true };
   }
 
   /** 当前激活标签页（助手页的默认操作对象）；非 http(s) 页面不可操作，返回 null */
@@ -90,16 +122,22 @@ export class PublishAssistant {
     };
   }
 
+  async rememberResource(url, tabId) {
+    const id = projectId(this.taskConfig().targetUrl);
+    const row = id ? await idbGet('projects', id) : null;
+    if (row) await idbPut('projects', { ...row, lastResourceUrl: url, lastTabId: tabId });
+  }
+
   /**
    * 绑定激活标签页：publishRuntime 已指向该页面则复用；否则新建会话——
    * 全框架注入 publisher（评论框可能在 iframe 里）+ 纯规则页面检测（验证码/登录/表单），
    * 并确定 refDomain（「定位同行网站」参考的收集目标域名）：优先用插件导航时记下的
    * 同行域名（pendingRef，立即发布/换一个时已知来源），兜底按 URL 查 analysis 表。
    */
-  async bind(tab) {
+  async bind(tab, signal, documentId = '') {
     const st = getState();
     const cur = st.publishRuntime;
-    if (cur && cur.resourceUrl === tab.url) {
+    if (cur && cur.resourceUrl.split('#')[0] === tab.url.split('#')[0] && (!documentId || cur.pageDocumentId === documentId)) {
       cur.tabId = tab.id; // SW 回收后 tabId 可能过期，每次操作前刷新
       // 页面可能被站点整页重载过（如 WAF 浏览器校验通过后跳转），注入不存活于导航之后，
       // 每次操作前重新注入（幂等守卫，成本很低）
@@ -108,6 +146,7 @@ export class PublishAssistant {
     }
     const rt = st.publishRuntime = {
       resourceUrl: tab.url,
+      pageDocumentId: documentId,
       tabId: tab.id,
       stage: 'awaiting_steps',
       refDomain: '',
@@ -124,7 +163,9 @@ export class PublishAssistant {
       rt.refDomain = this.pendingRef.domain;
     }
     await this.injectAll(tab.id).catch(() => {});
-    const d = await this.detectAll(tab.id).catch(() => null);
+    if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError');
+    const d = await abortable(this.detectAll(tab.id), signal).catch((e) => { if (signal?.aborted) throw e; return null; });
+    if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError');
     if (st.publishRuntime !== rt) return rt; // 检测期间用户切到了别的页面
     if (!d) {
       rt.uiStatus = { text: '无法注入页面脚本（可能被反爬拦截），可尝试手动复制评论粘贴' };
@@ -135,6 +176,7 @@ export class PublishAssistant {
         rt.uiStatus = { key: 'asstCaptcha' };
         addLog('publish', '检测到验证码，已标记资源；可在页面中手动完成验证后继续执行步骤', 'warn', tab.url);
       } else if (d.loginRequired) {
+        await this.markLoginRequired(tab.url);
         rt.uiStatus = { key: 'asstLogin' };
       } else if (!d.forms.length) {
         // 未找到表单不代表没有表单：可人工找到后点「识别表单」重试，或生成评论后复制手动粘贴
@@ -239,9 +281,9 @@ export class PublishAssistant {
   /** 注入 publisher.js 到页面的所有框架（评论框可能在 iframe 里，如 Disqus）；个别框架不可注入时退回主框架 */
   async injectAll(tabId) {
     try {
-      await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content/publisher.js'] });
+      await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ['content/publisher.js'], injectImmediately: true });
     } catch {
-      await chrome.scripting.executeScript({ target: { tabId }, files: ['content/publisher.js'] });
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['content/publisher.js'], injectImmediately: true });
     }
   }
 
@@ -252,8 +294,9 @@ export class PublishAssistant {
    */
   async detectAll(tabId) {
     const cfg = {
+      injectImmediately: true,
       func: (c) => window.__BCM_PUB__ && window.__BCM_PUB__.detect(c),
-      args: [{ selectors: PUBLISH_SELECTORS }],
+      args: [{ selectors: PUBLISH_SELECTORS, limits: { commentExpandSettleMs: LIMITS.commentExpandSettleMs, commentLinkBodyLimit: LIMITS.commentLinkBodyLimit, commentLinkAnchorLimit: LIMITS.commentLinkAnchorLimit }, pageUrl: getState().publishRuntime?.resourceUrl || '' }],
     };
     let results;
     try {
@@ -267,7 +310,7 @@ export class PublishAssistant {
     const top = frames.find((r) => r.frameId === 0) || frames[0];
     const forms = [];
     for (const r of frames) {
-      for (const f of r.result.forms || []) forms.push({ ...f, frameId: r.frameId });
+      for (const f of r.result.forms || []) forms.push({ ...f, frameId: r.frameId, documentId: r.documentId });
     }
     forms.sort((a, b) => (b.visible ? 1 : 0) - (a.visible ? 1 : 0));
     return {
@@ -277,27 +320,51 @@ export class PublishAssistant {
       forms: forms.slice(0, 3),
       hasCaptcha: frames.some((r) => r.result.hasCaptcha),
       loginRequired: frames.some((r) => r.result.loginRequired),
+      commentLinks: frames.map((r) => r.result.commentLinks).find((e) => e?.found === true) || { found: false },
     };
   }
 
+  async markLoginRequired(url) {
+    const rows = (await idbGetAll('analysis')).filter((r) => samePageUrl(r.url, url));
+    if (rows.length) await idbPutAll('analysis', rows.map((r) => ({ ...r, loginRequired: true })));
+  }
+
+  async preflightForm(tabId, signal) {
+    const data = await abortable(this.detectAll(tabId), signal);
+    if (data?.loginRequired) await this.markLoginRequired(getState().publishRuntime?.sourceUrl || getState().publishRuntime?.resourceUrl);
+    const candidate = data?.forms?.find((form) => form.visible === true);
+    if (!candidate) throw Object.assign(new Error('暂未识别到可填写的评论区。若网页已显示输入框，请重试检测；尚未展开时先点击 Comment / Reply。本次检测未调用 AI。'), { code: 'form_unavailable' });
+    const located = await abortable(this.frameCall(tabId, candidate.frameId, 'markCandidate', candidate.candidateId, candidate.documentId), signal);
+    if (!located?.ok) throw Object.assign(new Error(located?.error || '评论框尚未展开或不可填写，请先在网页展开后重试'), { code: 'form_unavailable' });
+    return { data, candidate };
+  }
+
+  async saveCommentLinkEvidence(url, evidence) {
+    const commentLinks = { found: evidence?.found === true, exampleUrl: evidence?.exampleUrl || '', checkedAt: Date.now() };
+    const rows = (await idbGetAll('analysis')).filter((r) => samePageUrl(r.url, url));
+    if (rows.length) await idbPutAll('analysis', rows.map((r) => ({ ...r, commentLinks })));
+    return commentLinks;
+  }
+
   /** 在表单所在框架里执行填表/提交/高亮（表单可能在 iframe 中） */
-  async frameCall(tabId, frameId, fn, arg = null) {
+  async frameCall(tabId, frameId, fn, arg = null, documentId = null) {
     // args 必须可序列化：submit 这类无参调用不能传 undefined（会抛 Value is unserializable）
     const [res] = await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId || 0] },
+      target: documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [frameId || 0] },
       func: (f, a) => window.__BCM_PUB__ && window.__BCM_PUB__[f] && window.__BCM_PUB__[f](a),
-      args: [fn, arg],
+      args: [fn, arg], injectImmediately: true,
     });
     return res && res.result;
   }
 
   /** 标题与摘要：长正文先经 AI 提炼（语言由设置 summaryLang 决定）；失败退回原标题 + 原始摘录 */
-  async summarize(url, title, excerpt) {
+  async summarize(url, title, excerpt, signal) {
     try {
-      const art = await summarizeArticle({ title, text: excerpt, lang: getState().settings.summaryLang || 'zh' });
+      const art = await summarizeArticle({ title, text: excerpt, lang: getState().settings.summaryLang || 'zh', signal });
       addLog('ai', `标题与摘要完成（${art.summary.length} 字）`, 'info', url);
       return art;
     } catch (e) {
+      if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError');
       addLog('ai', `标题与摘要失败，改用原标题与原始摘录：${e.message}`, 'warn', url);
       return { title: title || '', summary: excerpt || '', language: '' };
     }
@@ -308,78 +375,136 @@ export class PublishAssistant {
    * 操作对象 = 当前激活标签页；rt.uiStatus / rt.manual 更新后 notify，由面板从快照渲染
    * （uiStatus.key 走 i18n 翻译，动态错误文本用 uiStatus.text 直显）。
    */
-  async onStep(step, expectedTabId = null) {
-    if (!['summarize', 'detectForm', 'genComment', 'fill'].includes(step)) return { ok: false, error: '未知步骤' };
+  async onStep(step, expectedTabId = null, operationId = '', expectedUrl = '', sourceUrl = '', expectedTargetUrl = '', expectedDocumentId = '') {
+    if (expectedTargetUrl && projectId(expectedTargetUrl) !== projectId(this.taskConfig().targetUrl)) return { ok: false, error: '当前项目已改变' };
+    if (!['checkForm', 'summarize', 'detectForm', 'genComment', 'fill'].includes(step)) return { ok: false, error: '未知步骤' };
     const tab = await this.activeTab();
     if (!tab || (expectedTabId != null && tab.id !== expectedTabId))
-      return { ok: false, error: '当前标签页已切换，步骤已取消' };
+      return { ok: false, code: 'tab_changed', error: '当前标签页已切换，步骤已取消' };
+    if (expectedUrl && tab.url !== expectedUrl && !expectedDocumentId)
+      return { ok: false, code: 'page_changed', error: '网页发生了跳转，请重新读取后重试' };
+    if (operationId && this.cancelledOperations.has(operationId)) return { ok: false, cancelled: true };
     const busyKey = `${tab.id}:${step}`;
     if (this.stepBusy.has(busyKey)) return { ok: false, error: '该步骤正在执行，请等待完成' };
     this.stepBusy.add(busyKey);
-
+    const operation = { id: operationId, controller: new AbortController() };
+    this.operations.set(busyKey, operation);
+    const signal = operation.controller.signal;
+    const check = () => { if (signal.aborted) throw new DOMException('操作已取消', 'AbortError'); };
+    const verifyPage = async () => {
+      const active = await this.activeTab();
+      if (!active || active.id !== tab.id) {
+        const error = new Error('当前标签页已切换，步骤已取消');
+        error.code = 'tab_changed'; throw error;
+      }
+      if (!expectedDocumentId) return;
+      const page = await abortable(this.pageState(tab.id), signal);
+      if (page.documentId !== expectedDocumentId || page.pendingUrl || page.url?.split('#')[0] !== expectedUrl.split('#')[0]) {
+        const error = new Error('网页发生了跳转或刷新，请重新读取后重试');
+        error.code = 'page_changed'; throw error;
+      }
+      tab.url = page.url;
+      if (page.title) tab.title = page.title;
+    };
     try {
-      const rt = await this.bind(tab);
+      await verifyPage();
+      const rt = await abortable(this.bind(tab, signal, expectedDocumentId), signal);
+      check();
+      rt.operationId = operationId;
+      await verifyPage();
+      rt.sourceUrl = sourceUrl || rt.sourceUrl || tab.url;
       const st = getState();
       const cfg = this.taskConfig();
+      if (expectedTargetUrl && projectId(expectedTargetUrl) !== projectId(cfg.targetUrl)) throw new Error('当前项目已改变');
       const url = tab.url;
       const m = rt.manual || {};
       // 步骤开始：先更新状态文案并广播，让面板立刻显示「进行中」
-      const begin = async (key) => { rt.uiStatus = { key }; await this.notify(['publishRuntime']); };
+      const begin = async (key) => { check(); rt.uiStatus = { key }; await this.notify(['publishRuntime']); };
 
-      if (step === 'summarize') {
+      if (['summarize', 'genComment', 'fill'].includes(step) && !m.formValidated) {
+        throw Object.assign(new Error('请先检测、识别并确认可填写的表单，再执行后续步骤'), { code: 'form_unavailable' });
+      }
+      if (['summarize', 'genComment'].includes(step) && m.formKind === 'profile') {
+        throw new Error('资料页无需生成摘要或评论，请直接填写网址');
+      }
+      if (step === 'checkForm') {
+        rt.manual = { ...m, form: null, formValidated: false };
+        await begin('asstCheckingForm');
+        const { data, candidate } = await this.preflightForm(tab.id, signal);
+        check();
+        const commentLinks = await this.saveCommentLinkEvidence(rt.sourceUrl || url, data.commentLinks);
+        check();
+        const commentPolicy = commentLinks.found ? 'linked' : 'plain';
+        rt.manual = { ...m, commentLinks, commentPolicy,
+          ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), title: data.title || m.title, excerpt: data.excerpt || '', form: null,
+          formValidated: false, formKind: candidate.kind, frameId: candidate.frameId,
+          candidateId: candidate.candidateId, documentId: candidate.documentId };
+        rt.uiStatus = { key: 'asstCandidateLocated' };
+      } else if (step === 'summarize') {
         // 获取标题与摘要：AI 按设置里的 summaryLang 输出，同时识别文章语言；展示到助手页（可复制）
         await begin('asstSummarizing');
-        const art = await this.summarize(url, m.title, m.excerpt);
+        const art = await abortable(this.summarize(url, m.title, m.excerpt, signal), signal);
+        check();
         rt.manual = { ...m, sumTitle: art.title, summary: art.summary, artLang: art.language };
         rt.uiStatus = { key: 'asstSumDone' };
       } else if (step === 'detectForm') {
+        rt.manual = { ...m, form: null, formValidated: false };
         await begin('asstDetecting');
-        // 重新采集页面表单候选（跨框架，标题/摘要一并刷新）；表单可能在 iframe 里，记住 frameId
-        const d = await this.detectAll(tab.id).catch(() => null);
-        const frameId = (d && d.forms.length && d.forms[0].frameId) || 0;
-        // 允许识别失败：表单留空也继续走「生成评论」，评论会展示在助手页上，可手动复制粘贴
-        let form = null;
-        if (d && d.ok && d.forms.length) {
-          try {
-            form = await detectForm({ formHtml: d.forms[0].html, pageUrl: url });
-            if (!form || (!form.comment && !form.url)) throw new Error('未识别到评论框或网址字段');
-            if (d.forms[0].kind === 'profile' && (!form.url || !form.submit)) throw new Error('资料页未识别到网址字段和提交按钮');
-            addLog('ai', `表单识别成功${frameId ? '（在 iframe 中）' : ''}（留链方式：${form.linkMethod || 'website_field'}）`, 'success', url);
-          } catch (e) {
-            addLog('ai', `表单识别失败，使用默认选择器兜底：${e.message}`, 'warn', url);
-            form = d.forms[0].kind === 'profile' ? null : defaultForm();
-          }
-        } else {
-          addLog('publish', '页面上未找到评论表单，跳过表单识别（生成评论后可从助手页复制手动填写）', 'warn', url);
+        const { data: d, candidate } = await this.preflightForm(tab.id, signal);
+        const frameId = candidate.frameId || 0;
+        let form;
+        try {
+          form = await detectForm({ formHtml: candidate.html, pageUrl: url, signal });
+          if (!form || (!form.comment && !form.url)) throw new Error('未识别到评论框或网址字段');
+        } catch (e) {
+          check();
+          if (candidate.kind === 'profile') throw e;
+          addLog('ai', `表单识别失败，验证默认选择器：${e.message}`, 'warn', url);
+          form = defaultForm();
         }
-        rt.manual = { ...m, title: (d && d.title) || m.title, excerpt: (d && d.excerpt) || m.excerpt,
-          form, formKind: (d && d.forms[0] && d.forms[0].kind) || 'blog_comment', frameId };
-        // 滚动到识别出的表单并高亮（在表单所在框架执行），让人工确认 AI 的识别结果
-        if (form) await this.frameCall(tab.id, frameId, 'markForm', form);
-        rt.uiStatus = { key: form ? 'asstFormDone' : 'asstNoFormShort' };
+        if (candidate.kind === 'blog_comment' && candidate.commentSelector) form.comment = candidate.commentSelector;
+        const valid = await abortable(this.frameCall(tab.id, frameId, 'validateForm',
+          { form, candidateId: candidate.candidateId }, candidate.documentId), signal);
+        check();
+        if (!valid?.ok) {
+          rt.manual = { ...m, form: null, formValidated: false };
+          throw Object.assign(new Error(valid?.error || '未确认可填写的表单，已停止后续 AI 步骤'), { code: 'form_unavailable' });
+        }
+        const commentLinks = await this.saveCommentLinkEvidence(rt.sourceUrl || url, d.commentLinks);
+        check();
+        form.linkMethod = candidate.kind === 'profile' ? 'website_field' : commentLinks.found ? 'comment_body' : valid.hasWebsite ? 'website_field' : 'plain_text';
+        const commentPolicy = commentLinks.found ? 'linked' : 'plain';
+        rt.manual = { ...m, commentLinks, commentPolicy,
+          ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), title: d.title || m.title, excerpt: d.excerpt || m.excerpt,
+          form, formValidated: true, formKind: candidate.kind, frameId,
+          candidateId: candidate.candidateId, documentId: candidate.documentId,
+          ...(valid.profileOnly ? { identity: { ...st.settings.identity, website: cfg.targetUrl } } : {}) };
+        rt.uiStatus = { key: 'asstFormDone' };
+        addLog('publish', `已定位并验证表单（留链方式：${form.linkMethod}）`, 'info', url);
       } else if (step === 'genComment') {
-        // 不依赖表单识别结果：识别失败也照常生成评论，展示在助手页上供手动复制
+        // 表单已验证后，按已加载评论的外链证据决定正文是否带链接
         await begin('asstGenerating');
         // 标题与摘要优先复用「获取标题与摘要」的缓存；没点过则自动生成一次（同样缓存，
         // 反复点「生成评论」换一条时不会重复总结）
         const art = (m.summary != null && m.sumTitle != null)
           ? { title: m.sumTitle, summary: m.summary, language: m.artLang || '' }
-          : await this.summarize(url, m.title, m.excerpt);
+          : await abortable(this.summarize(url, m.title, m.excerpt, signal), signal);
         const comment = await generateComment(
           { url, title: art.title, text: art.summary },
           {
             targetUrl: cfg.targetUrl,
             siteIntro: cfg.siteIntro,
             mainKeyword: cfg.mainKeyword,
-            articleLang: art.language,
+            articleLang: art.language, linkMethod: m.commentLinks?.found === true ? 'comment_body' : 'plain_text', signal,
           },
         );
-        addLog('ai', comment.includes('<a') ? '评论生成完成（正文内嵌链接）' : '评论生成完成', 'success', url);
+        addLog('ai', comment.includes('<a') ? '评论生成完成（正文内嵌链接）' : '评论生成完成（普通文本）', 'success', url);
         let identity;
         try {
-          identity = await generateIdentity({ title: art.title, text: art.summary });
+          identity = await generateIdentity({ title: art.title, text: art.summary, signal });
           addLog('ai', `身份生成：${identity.name} <${identity.email}>`, 'info', url);
         } catch (e) {
+          check();
           addLog('ai', `身份生成失败，使用设置里的默认身份：${e.message}`, 'warn', url);
           identity = { name: st.settings.identity.name, email: st.settings.identity.email };
         }
@@ -390,39 +515,59 @@ export class PublishAssistant {
         const readLang = st.settings.summaryLang || 'zh';
         if (!langMatches(art.language, readLang)) {
           try {
-            translation = await translateComment(comment, readLang);
+            translation = await translateComment(comment, readLang, signal);
           } catch (e) {
+            check();
             addLog('ai', `评论译文生成失败（不影响发布）：${e.message}`, 'warn', url);
           }
         }
         // 评论/译文/昵称/邮箱全部落进 rt.manual，由助手页从快照渲染（每个字段带复制按钮）
+        check();
         rt.manual = { ...m, sumTitle: art.title, summary: art.summary, artLang: art.language, comment, translation, identity };
         rt.uiStatus = { key: 'asstCommentDone' };
       } else if (step === 'fill') {
+        check();
+      await verifyPage();
+      if (st.publishRuntime !== rt || this.taskConfig().targetUrl !== cfg.targetUrl) throw new Error('项目或页面已改变，请重新准备');
+        const rows = await idbGetAll('analysis');
+        if (rows.some((r) => r.url === url && r.enabled === false)) throw new Error('该资源已失效，所有项目均已停用');
         // 评论与身份二选一即可填：个人主页类页面只需身份（昵称/邮箱/网址），没有评论框
         if (!m.comment && !m.identity) throw new Error('请先生成评论（或身份），再执行「自动填写表单」');
         await begin('asstFilling');
         // 表单识别失败时用默认选择器兜底；仍填不进去可重试，或从助手页复制评论手动粘贴
         if (m.formKind === 'profile' && (!m.form || !m.form.url)) throw new Error('资料页未识别到可编辑的网址字段，不能自动填表');
         const form = m.form || defaultForm();
-        const f = await this.frameCall(tab.id, m.frameId || 0, 'fill',
-          { form, comment: m.comment, identity: m.identity, mode: 'semi', resourceUrl: url });
+        check();
+        await verifyPage();
+        const current = await chrome.tabs.get(tab.id);
+        if (current.url?.split('#')[0] !== url.split('#')[0]) throw new Error('页面已改变，请重新准备');
+        const f = await abortable(this.frameCall(tab.id, m.frameId || 0, 'fill',
+          { form, candidateId: m.candidateId, comment: m.comment, identity: m.identity, mode: 'semi', resourceUrl: url }, m.documentId), signal);
+        check();
         if (!f || !f.ok) throw new Error((f && f.error) || '未知错误');
         addLog('publish', `表单已填入（正文:${f.filled.comment ? '✓' : '✗'} 昵称:${f.filled.author ? '✓' : '✗'} 邮箱:${f.filled.email ? '✓' : '✗'} 网址:${f.filled.website ? '✓' : '✗'}）`, 'info', url);
         // fill 成功后进入待确认阶段：面板允许人工记账/跳过，绝不由插件代点提交
         rt.stage = 'awaiting_review';
         rt.uiStatus = { key: 'asstReady' };
       }
+      check();
+      await verifyPage();
+      if (st.publishRuntime !== rt || this.taskConfig().targetUrl !== cfg.targetUrl) throw new Error('项目或页面已改变，请重新准备');
       await this.notify(['publishRuntime', 'logs']);
       return { ok: true };
     } catch (e) {
+      if (signal.aborted) return { ok: false, cancelled: true };
       addLog('publish', `步骤执行失败：${e.message}`, 'error', tab.url);
       const rt = getState().publishRuntime;
-      if (rt && rt.resourceUrl === tab.url) rt.uiStatus = { text: `步骤失败：${e.message}` }; // 面板直显，可直接再点一次该步骤重试
+      if (e.code === 'page_changed' && rt?.operationId === operationId) getState().publishRuntime = null;
+      else if (rt && rt.resourceUrl === tab.url) rt.uiStatus = { text: `步骤失败：${e.message}` }; // 面板直显，可直接再点一次该步骤重试
       await this.notify(['publishRuntime', 'logs']);
-      return { ok: false, error: e.message };
+      return { ok: false, code: e.code, error: e.message };
     } finally {
-      this.stepBusy.delete(busyKey);
+      if (this.operations.get(busyKey) === operation) {
+        this.operations.delete(busyKey);
+        this.stepBusy.delete(busyKey);
+      }
     }
   }
 
@@ -549,12 +694,21 @@ export class PublishAssistant {
     }
   }
 
+  async verifyResourceFromResult(url, status) {
+    if (!['ok', 'pending'].includes(status)) return;
+    const rows = (await idbGetAll('analysis')).filter((r) => samePageUrl(r.url, url));
+    if (!rows.length) return;
+    const annotations = { ...resourceAnnotationMap(rows).get(rows[0].url), verification: 'verified',
+      ...(status === 'pending' ? { moderation: 'yes' } : {}), updatedAt: Date.now() };
+    await idbPutAll('analysis', rows.map((r) => ({ ...r, annotations })));
+  }
+
   /**
    * 助手页「标注为已发过」：不经提交流程，直接往 published 表补一条记录（主键 [url, targetUrl]），
    * 用于人工确认「这个页面以前发过了」的防重复。目标地址取「当前任务」（缺省回落设置里的身份网址），
    * 同行域名 = 面板「定位同行网站」输入框的值，空则回落会话 refDomain；已有同主键记录则拒绝覆盖。
    */
-  async markAsPublished(domain, { resourceUrl, expectedTabId, expectedTargetUrl, requirePrepared = false } = {}) {
+  async markAsPublished(domain, { resourceUrl, expectedTabId, expectedTargetUrl, requirePrepared = false, status = 'manual', note = '' } = {}) {
     const tab = await this.activeTab();
     if (!tab) return { ok: false, error: '当前没有可操作的网页标签页' };
     if (expectedTabId != null && tab.id !== expectedTabId)
@@ -567,8 +721,11 @@ export class PublishAssistant {
     // 连续模式可能已跳到提交结果页：只允许登记当前会话绑定的原始资源页。
     // 若 URL 仍停在候选页，也允许用户亲自完成提交后再登记。
     const url = resourceUrl || tab.url;
-    if (!/^https?:\/\//i.test(url) || (requirePrepared && (rt?.resourceUrl !== url || rt.stage !== 'awaiting_review'))
-      || (resourceUrl && !requirePrepared && rt?.resourceUrl !== resourceUrl && tab.url !== resourceUrl))
+    const project = !requirePrepared && resourceUrl && tab.url !== resourceUrl
+      ? await idbGet('projects', projectId(cfg.targetUrl)) : null;
+    const remembered = project?.lastResourceUrl === url && project?.lastTabId === tab.id;
+    if (!/^https?:\/\//i.test(url) || (requirePrepared && ((rt?.sourceUrl || rt?.resourceUrl) !== url || rt.stage !== 'awaiting_review'))
+      || (resourceUrl && !requirePrepared && (rt?.sourceUrl || rt?.resourceUrl) !== resourceUrl && tab.url !== resourceUrl && !remembered))
       return { ok: false, error: '无法确认原资源页正在等待人工确认，请停止连续准备并核对后再记录' };
     // 网页点提交后若跳到了另一页，确认必须来自同一个专用标签；不接受用其他网页冒充结果页。
     if (requirePrepared && rt.tabId !== tab.id)
@@ -578,11 +735,13 @@ export class PublishAssistant {
         return { ok: false, error: '该页面与当前目标地址已有发布记录' };
       const refDomain = (domain || '').trim() || (rt && rt.resourceUrl === url ? rt.refDomain : '') || '';
       await idbPut('published', { url, targetUrl: cfg.targetUrl, targetDomain: refDomain,
-        taskName: cfg.name || '', publishedAt: fmtDateTime(), status: 'manual', failReason: '人工核对网页结果后确认' });
-      // 人工确认只记历史，不暗示插件已验证网页成功；供备注与项目进度使用。
+        taskName: cfg.name || '', publishedAt: fmtDateTime(), status: ['ok', 'pending'].includes(status) ? status : 'manual',
+        comment: String(note || '').trim(), failReason: '人工核对网页结果后确认' });
+      await this.verifyResourceFromResult(url, status);
+      // 人工记录的发布结果同步到共享资源，项目结果仍按目标地址独立保存。
       getState().lastPublish = { url, targetUrl: cfg.targetUrl, taskName: cfg.name,
-        publishedAt: fmtDateTime(), status: 'manual', note: '' };
-      if (rt && rt.resourceUrl === url) {
+        publishedAt: fmtDateTime(), status: ['ok', 'pending'].includes(status) ? status : 'manual', note: String(note || '').trim() };
+      if (rt && (rt.sourceUrl || rt.resourceUrl) === url) {
         rt.stage = 'awaiting_steps';
         rt.manual = { ...(rt.manual || {}), comment: null, translation: '', identity: null };
         rt.uiStatus = { key: 'asstPublishedMarked' };
@@ -659,26 +818,40 @@ export class PublishAssistant {
    * 对当前任务目标地址无记录；ready 优先于 captcha，同档按命中时间新→旧。
    */
   /** 资源页选中一条：不覆盖当前标签（可能是插件页面/用户正在看的网页），在新标签打开候选页。 */
-  async openResource(url, refDomain) {
+  async openResource(url, refDomain, operationId = '') {
+    if (operationId && this.cancelledOperations.has(operationId)) return { ok: false, cancelled: true };
     if (!/^https?:\/\//i.test(url || '')) return { ok: false, error: '资源网址无效' };
     this.pendingRef = { url, domain: refDomain || '' };
     const tab = await chrome.tabs.create({ url, active: true });
+    if (operationId && this.cancelledOperations.has(operationId)) {
+      await chrome.tabs.remove(tab.id).catch(() => {});
+      return { ok: false, cancelled: true };
+    }
+    await this.rememberResource(url, tab.id);
     addLog('publish', '已在新标签页打开候选资源', 'info', url);
     await this.notify(['logs']);
     return { ok: true, url, tabId: tab.id };
   }
 
   /** 连续准备只导航自己的标签；该标签暂时不在前台时先暂停，不覆盖其它标签。 */
-  async navigateTo(url, refDomain, expectedTabId = null) {
+  async navigateTo(url, refDomain, expectedTabId = null, operationId = '') {
     const tab = await this.activeTab();
     if (!tab || (expectedTabId != null && tab.id !== expectedTabId))
       return { ok: false, error: '当前标签页已切换，导航已取消' };
     if (!/^https?:\/\//i.test(url || '')) return { ok: false, error: '资源网址无效' };
+    let timer;
+    let previous = {};
+    try {
+      previous = await Promise.race([this.pageState(tab.id), new Promise((resolve) => { timer = setTimeout(() => resolve({}), LIMITS.publishNavigationProbeMs); })]);
+    } catch { /* 页面不可读取时仍允许导航，使用旧 URL 拦截上一页 */ }
+    finally { clearTimeout(timer); }
+    if (operationId && this.cancelledOperations.has(operationId)) return { ok: false, cancelled: true };
     this.pendingRef = { url, domain: refDomain || '' };
     await chrome.tabs.update(tab.id, { url });
+    await this.rememberResource(url, tab.id);
     addLog('publish', '已在当前标签页打开资源', 'info', url);
     await this.notify(['logs']);
-    return { ok: true, url };
+    return { ok: true, url, tabId: tab.id, previousUrl: tab.url, previousDocumentId: previous.documentId || '' };
   }
 
   /** 批量准备清单：只读 IDB，不自动提交；明确任务目标后才允许排队。 */
@@ -689,8 +862,10 @@ export class PublishAssistant {
       idbGetAll('analysis'), idbGetAll('published'), idbGetAll('projectSkips'),
     ]);
     const skipped = new Set(skips.filter((r) => projectId(r.targetUrl) === projectId(target)).map((r) => r.url));
+    const project = await idbGet('projects', projectId(target));
     return { ok: true, resources: selectPublishCandidates(analysis, published, target)
       .filter((r) => !skipped.has(r.url))
+      .sort((a, b) => Number(b.url === project?.lastResourceUrl) - Number(a.url === project?.lastResourceUrl))
       .map((r) => ({ url: r.url, targetDomain: r.targetDomain || '', type: r.type || 'blog_comment' })) };
   }
 
@@ -704,6 +879,7 @@ export class PublishAssistant {
     const url = candidates[0].url;
     this.pendingRef = { url, domain: candidates[0].targetDomain || '' };
     await chrome.tabs.update(tab.id, { url });
+    await this.rememberResource(url, tab.id);
     addLog('publish', '换一个：已在当前标签页打开下一条未发布资源', 'info', url);
     await this.notify(['logs']);
     return { ok: true, url };

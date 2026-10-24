@@ -41,19 +41,23 @@
   }
 
   // 裸按钮兜底：很多简易评论框/资料页用不带 type 属性的 <button>（属性选择器匹配不到），按文案识别
-  const SUBMIT_HINT = /post|submit|comment|reply|send|save|update|register|join|发表|提交|发布|评论|保存|更新|注册|确定|确认/i;
+  const SUBMIT_HINT = /post|publish|submit|comment|reply|send|save|update|register|join|发表|提交|发布|评论|保存|更新|注册|确定|确认/i;
 
-  function findSubmitIn(scope, submitSel) {
-    for (const sc of [...new Set([scope, document].filter(Boolean))]) {
-      const bySel = submitSel ? q(submitSel, sc) : null;
-      if (bySel) return bySel;
-      const explicit = qa('input[type="submit"], button[type="submit"], .submit, #submit', sc)[0];
-      if (explicit) return explicit;
-      const byText = qa('button, input[type="button"]', sc)
-        .find((el) => SUBMIT_HINT.test(((el.value || '') + ' ' + (el.textContent || '')).trim()));
-      if (byText) return byText;
-    }
-    return null;
+  let pageSelectors = {};
+
+  function findSubmitIn(scope, submitSel, allowDisabled = false) {
+    const sc = scope || document;
+    const available = (el) => visible(el) && (allowDisabled || (!el.disabled && el.getAttribute('aria-disabled') !== 'true'));
+    const bySel = submitSel ? q(submitSel, sc) : null;
+    if (available(bySel)) return bySel;
+    const explicit = qa('input[type="submit"], button[type="submit"], .submit, #submit', sc).find(available);
+    if (explicit) return explicit;
+    const byText = qa('button, input[type="button"]', sc)
+      .find((el) => available(el) && SUBMIT_HINT.test(((el.value || '') + ' ' + (el.textContent || '')).trim()));
+    if (byText) return byText;
+    return qa((pageSelectors.submitAction || []).join(','), sc).find((el) => available(el)
+      && /^(publish(?: comment| reply)?|submit(?: comment| reply)?|post(?: comment| reply)?|send(?: comment| reply)?|提交(?:评论)?|发表(?:评论)?|发布(?:评论)?)$/i
+        .test((el.textContent || '').replace(/\s+/g, ' ').trim())) || null;
   }
 
   /** 归一化域名：支持完整 URL 或裸域名，去 www、转小写 */
@@ -63,10 +67,68 @@
     catch { return String(u).replace(/^https?:\/\//i, '').split('/')[0].replace(/^www\./, '').toLowerCase(); }
   }
 
+  let formCandidates = [];
+
+  function visible(el) {
+    if (!el || !el.isConnected) return false;
+    const style = getComputedStyle(el);
+    return style.visibility !== 'hidden' && style.visibility !== 'collapse'
+      && (el.offsetParent !== null || el.getClientRects().length > 0);
+  }
+
+  function editable(el) {
+    return visible(el) && !el.disabled && !el.readOnly && el.getAttribute('aria-disabled') !== 'true';
+  }
+
+  function editableWebsite(selectors, root) {
+    for (const selector of selectors || []) {
+      const match = qa(selector, root).find(editable);
+      if (match) return match;
+    }
+    return null;
+  }
+
+  function selectorFor(el) {
+    if (el.id) {
+      const selector = '#' + CSS.escape(el.id);
+      if (qa(selector).length === 1) return selector;
+    }
+    const parts = [];
+    for (let node = el; node && node !== document.documentElement; node = node.parentElement) {
+      const siblings = [...node.parentElement.children].filter((child) => child.tagName === node.tagName);
+      parts.unshift(`${node.tagName.toLowerCase()}:nth-of-type(${siblings.indexOf(node) + 1})`);
+    }
+    return 'html > ' + parts.join(' > ');
+  }
+
+  /** 只扫描已加载的评论正文；HTML 字样、作者入口和编辑器里的链接不算证据。 */
+  function commentLinkEvidence(selectors, pageUrl, limits) {
+    let site;
+    try { site = new URL(pageUrl || location.href).hostname.replace(/^www\./, ''); } catch { return { found: false }; }
+    const excluded = selectors.commentLinkExclude?.join(',');
+    for (const body of qa((selectors.commentBody || []).join(',')).slice(0, limits.commentLinkBodyLimit)) {
+      if (excluded && body.closest(excluded)) continue;
+      for (const anchor of qa('a[href]', body).slice(0, limits.commentLinkAnchorLimit)) {
+        if (!editable(anchor) || (excluded && anchor.closest(excluded)) || !anchor.textContent.trim()) continue;
+        if (qa('img,svg', anchor).length) continue;
+        const raw = anchor.getAttribute('href');
+        if (!raw || raw.trim().startsWith('#')) continue;
+        let url;
+        try { url = new URL(raw, location.href); } catch { continue; }
+        if (!['http:', 'https:'].includes(url.protocol)) continue;
+        const host = url.hostname.replace(/^www\./, '');
+        if (host === site || host.endsWith('.' + site) || site.endsWith('.' + host)) continue;
+        return { found: true, exampleUrl: url.href };
+      }
+    }
+    return { found: false };
+  }
+
   // ---------- detect：采集表单候选与页面信息 ----------
 
-  function detect(cfg) {
+  async function detect(cfg) {
     const selectors = (cfg && cfg.selectors) || {};
+    pageSelectors = selectors;
     try {
       const title = (document.querySelector('title')?.textContent || document.title || '').trim();
       const article = q('article') || q('main') || q('.entry-content') || q('.post-content');
@@ -83,31 +145,69 @@
         loginRequired = ['log in to leave a comment', 'must be logged in', '请登录后发表评论'].some((h) => hay.includes(h));
       }
 
-      // 表单候选：包含 textarea 的 form（兼容无 form 包裹的评论组件）
-      // 个人主页/资料页没有评论框：把「含网址输入框」的可见 form 也作为候选（填资料留链）
+      // 富文本编辑器会隐藏原 textarea，只保留 contenteditable 编辑区。
       const forms = [];
+      formCandidates = [];
       const seen = new Set();
-      const websiteSelectors = selectors.website || [];
-      const candidates = [...document.querySelectorAll('form')].filter((f) => f.querySelector('textarea'));
-      for (const textarea of document.querySelectorAll('textarea')) {
-        if (!textarea.closest('form') && textarea.offsetParent) candidates.push(textarea.closest('div') || textarea);
+      const commentSelector = (selectors.comment || []).join(',');
+      const comments = qa(commentSelector).filter((el) => editable(el)
+        && (el.tagName === 'TEXTAREA' || el.isContentEditable));
+      const candidates = [];
+      for (const target of comments) {
+        if (selectors.commentExpandOnFocus?.length && target.matches(selectors.commentExpandOnFocus.join(','))
+          && document.activeElement !== target) {
+          target.focus({ preventScroll: true });
+          await new Promise((resolve) => setTimeout(resolve, cfg?.limits?.commentExpandSettleMs || 0));
+        }
+        const component = selectors.commentScope?.length ? target.closest(selectors.commentScope.join(',')) : null;
+        let scope = component || target.closest('form') || target.parentElement;
+        while (scope && scope !== document.body && !scope.contains(findSubmitIn(scope, null, true))) scope = scope.parentElement;
+        if (!scope || scope === document.body || !scope.contains(findSubmitIn(scope, null, true))) continue;
+        candidates.push({ target, scope, kind: 'blog_comment' });
       }
-      for (const f of document.querySelectorAll('form')) {
-        if (f.querySelector('textarea, input[type="password"]') || !f.offsetParent) continue;
-        if (websiteSelectors.some((s) => q(s, f)) && f.querySelector('button[type="submit"], input[type="submit"]')) candidates.push(f);
+      for (const scope of document.querySelectorAll('form')) {
+        if (comments.some((el) => scope.contains(el)) || scope.querySelector('input[type="password"]')) continue;
+        const target = editableWebsite(selectors.website, scope);
+        if (target && scope.contains(findSubmitIn(scope, null, true))) candidates.push({ target, scope, kind: 'profile' });
       }
-      for (const f of candidates) {
-        if (seen.has(f)) continue;
-        seen.add(f);
-        const html = f.outerHTML.slice(0, 15000);
-        forms.push({ html, visible: !!f.offsetParent, kind: f.querySelector('textarea') ? 'blog_comment' : 'profile' });
+      for (const candidate of candidates) {
+        if (seen.has(candidate.scope)) continue;
+        seen.add(candidate.scope);
+        const candidateId = formCandidates.push(candidate) - 1;
+        forms.push({ html: candidate.scope.outerHTML.slice(0, 15000), visible: true, kind: candidate.kind, candidateId,
+          commentSelector: candidate.kind === 'blog_comment' ? selectorFor(candidate.target) : '' });
       }
       forms.sort((a, b) => (b.visible ? 1 : 0) - (a.visible ? 1 : 0));
 
-      return { ok: true, url: location.href, title, excerpt, forms: forms.slice(0, 3), hasCaptcha, loginRequired };
+      return { ok: true, url: location.href, title, excerpt, forms: forms.slice(0, 3), hasCaptcha, loginRequired, commentLinks: commentLinkEvidence(selectors, cfg?.pageUrl, cfg?.limits || {}) };
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
     }
+  }
+
+  function markCandidate(candidateId) {
+    const target = formCandidates[candidateId]?.target;
+    if (!editable(target)) return { ok: false, error: '评论框尚未展开或不可填写，请先在网页展开 Comment / Reply' };
+    return markElement(target);
+  }
+
+  function validateForm(cfg) {
+    const form = cfg.form || {}, candidate = formCandidates[cfg.candidateId];
+    const target = candidate?.target;
+    if (!editable(target)) return { ok: false, error: '表单已改变或不可填写，请重新检测' };
+    if (pageSelectors.commentExpandOnFocus?.length && target.matches(pageSelectors.commentExpandOnFocus.join(','))) target.focus({ preventScroll: true });
+    const scope = candidate.scope;
+    const find = (selector) => {
+      try { return q(selector, scope) || (selector && target.matches(selector) ? target : null); } catch { return null; }
+    };
+    const comment = find(form.comment), website = find(form.url);
+    const button = findSubmitIn(scope, form.submit, true);
+    const profileOnly = candidate.kind === 'profile';
+    if ((!profileOnly && (!editable(comment) || comment !== target))
+      || (profileOnly && (!editable(website) || website !== target))
+      || !button || !scope.contains(button)) return { ok: false, error: '识别出的字段或提交按钮不在当前可填写表单中' };
+    markElement(target);
+    return { ok: true, hasWebsite: editable(website), profileOnly };
   }
 
   // ---------- fill：填表 ----------
@@ -120,9 +220,10 @@
       const identity = cfg.identity || {};
       const filled = { comment: false, author: false, email: false, website: false };
 
-      // 优先在识别到的表单范围内找字段，找不到再全局找
-      const scopeHint = form.formSelector ? q(form.formSelector) : null;
-      const scopes = [scopeHint, document].filter(Boolean);
+      const valid = validateForm({ form, candidateId: cfg.candidateId });
+      if (!valid.ok) return valid;
+      const scopeHint = formCandidates[cfg.candidateId].scope;
+      const scopes = [scopeHint];
 
       const pick = (sel) => {
         for (const sc of scopes) {
@@ -133,18 +234,38 @@
       };
 
       const put = (el, value, key) => {
-        if (!el || !value) return false;
-        setNativeValue(el, value);
+        if (!editable(el) || !value) return false;
+        if (el.isContentEditable) {
+          // 用文本节点构造内容，只保留评论里安全的链接，不执行模型返回的 HTML。
+          const source = new DOMParser().parseFromString(String(value), 'text/html');
+          const fragment = document.createDocumentFragment();
+          const append = (node, parent) => {
+            if (node.nodeType === Node.TEXT_NODE) { parent.append(document.createTextNode(node.textContent)); return; }
+            if (node.nodeType !== Node.ELEMENT_NODE) return;
+            if (['SCRIPT', 'STYLE'].includes(node.tagName)) return;
+            let container = parent;
+            if (node.tagName === 'A' && /^https?:\/\//i.test(node.getAttribute('href') || '')) {
+              container = document.createElement('a');
+              container.href = node.getAttribute('href').trim();
+              parent.append(container);
+            } else if (node.tagName === 'BR') { parent.append(document.createElement('br')); return; }
+            for (const child of node.childNodes) append(child, container);
+          };
+          for (const node of source.body.childNodes) append(node, fragment);
+          el.replaceChildren(fragment);
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: null }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          el.dispatchEvent(new FocusEvent('blur'));
+        } else setNativeValue(el, value);
         filled[key] = true;
         return true;
       };
 
       const commentEl = pick(form.comment);
+      if (form.comment && !editable(commentEl)) return { ok: false, error: '评论框已隐藏或不可填写，请先展开表单再重试' };
       const websiteEl = form.linkMethod === 'comment_body' ? null : pick(form.url || '#url');
       const profileForm = websiteEl && websiteEl.closest && websiteEl.closest('form');
-      const profileOnly = !!(profileForm && websiteEl.offsetParent && !websiteEl.disabled && !websiteEl.readOnly
-        && !profileForm.querySelector('textarea, input[type="password"]')
-        && profileForm.querySelector('button[type="submit"], input[type="submit"]'));
+      const profileOnly = valid.profileOnly;
       // 网址字段必须属于当前表单，不能在资料页误填登录/搜索等其它表单
       if (profileOnly && !form.url) return { ok: false, error: '资料页未识别到网址字段，请先识别表单' };
       put(commentEl, cfg.comment, 'comment');
@@ -157,7 +278,7 @@
 
       // 找提交按钮备用
       const scopeEl = profileOnly ? profileForm : (scopeHint || (commentEl && commentEl.closest('form')) || document);
-      const submitBtn = findSubmitIn(scopeEl, form.submit);
+      const submitBtn = findSubmitIn(scopeEl, form.submit, true);
 
       lastFill = {
         submitSel: form.submit || '',
@@ -240,6 +361,13 @@
       const f = form || {};
       const el = (f.comment && q(f.comment)) || (f.url && q(f.url)) || (f.formSelector && q(f.formSelector));
       if (!el) return { ok: false, error: '页面上未找到识别出的表单元素' };
+      return markElement(el);
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  }
+
+  function markElement(el) {
       unmarkForm();
       scrollCenter(el);
       const prev = {};
@@ -247,9 +375,6 @@
       formMarked = { el, prev };
       for (const p of MARK_PROPS) el.style[p] = FORM_MARK_STYLE[p];
       return { ok: true };
-    } catch (e) {
-      return { ok: false, error: String((e && e.message) || e) };
-    }
   }
 
   /**
@@ -362,5 +487,5 @@
     }
   }
 
-  window.__BCM_PUB__ = { detect, fill, submit, probeSubmit, cleanup, markForm, locateLink };
+  window.__BCM_PUB__ = { detect, markCandidate, validateForm, fill, submit, probeSubmit, cleanup, markForm, locateLink };
 })();

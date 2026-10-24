@@ -236,3 +236,71 @@ test('buildCommentWithLink：占位符替换、href 右引号前换行、无占�
   const emptyAnchor = buildCommentWithLink('a {{LINK:}} b', 'https://s.com/', 'kw');
   assert.ok(emptyAnchor.includes('>kw</a>'), '空占位符应回退主关键词');
 });
+
+test('取消 AI 正文读取：立即中止，迟到响应不再继续', async () => {
+  getState().settings.openrouterKey = 'test-key';
+  const controller = new AbortController();
+  let bodyStarted, requestSignal;
+  const started = new Promise((resolve) => { bodyStarted = resolve; });
+  globalThis.fetch = async (_url, options) => {
+    requestSignal = options.signal;
+    return { ok: true, json: () => { bodyStarted(); return new Promise(() => {}); } };
+  };
+  const pending = chat('classify', [], { signal: controller.signal });
+  await started;
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(requestSignal.aborted, true);
+});
+
+test('AI 超时覆盖正文读取，不能在响应头返回后失效', async () => {
+  const settings = getState().settings, previous = settings.aiTimeoutMs;
+  settings.aiTimeoutMs = 15;
+  globalThis.fetch = async () => ({ ok: true, json: () => new Promise(() => {}) });
+  try { await assert.rejects(chat('classify', []), /AI 请求超时/); }
+  finally { settings.aiTimeoutMs = previous; }
+});
+
+test('已验证网址栏：普通评论不要求占位符，也不会重试浪费额度', async () => {
+  const { generateComment } = await import('../extension/lib/openrouter.js');
+  getState().settings.openrouterKey = 'test-key';
+  let calls = 0;
+  globalThis.fetch = async (_url, init) => {
+    calls++;
+    assert.match(JSON.parse(init.body).messages[0].content, /独立网址栏/);
+    return { ok: true, json: async () => ({ choices: [{ message: { content: 'The specific example clarified this step.' } }] }) };
+  };
+  const result = await generateComment({ url: 'https://blog.example', text: '文章摘要' },
+    { targetUrl: 'https://target.example', linkMethod: 'website_field' });
+  assert.equal(result, 'The specific example clarified this step.');
+  assert.equal(calls, 1);
+});
+
+test('网址栏模式意外返回占位符时保留文字，不重复插入正文链接', async () => {
+  const { generateComment } = await import('../extension/lib/openrouter.js');
+  stubFetch('I use {{LINK:writing tools}} for this. <a href="https://target.example">Example</a>');
+  assert.equal(await generateComment({ url: 'https://blog.example' },
+    { targetUrl: 'https://target.example', linkMethod: 'website_field' }), 'I use writing tools for this. Example');
+});
+
+test('普通文本模式即使有目标网址也不要求链接，不会重试', async () => {
+  const { generateComment } = await import('../extension/lib/openrouter.js');
+  let calls = 0;
+  globalThis.fetch = async (_url, init) => {
+    calls++;
+    assert.match(JSON.parse(init.body).messages[0].content, /只输出普通评论文本/);
+    return { ok: true, json: async () => ({ choices: [{ message: { content: 'The example explains the tradeoff clearly.' } }] }) };
+  };
+  assert.equal(await generateComment({ url: 'https://blog.example' },
+    { targetUrl: 'https://target.example', linkMethod: 'plain_text' }), 'The example explains the tradeoff clearly.');
+  assert.equal(calls, 1);
+});
+
+test('普通文本模式去掉模型意外生成的 HTML、占位符、Markdown 和裸网址', async () => {
+  const { generateComment } = await import('../extension/lib/openrouter.js');
+  stubFetch('Try {{LINK:these tools}} and <a href="https://target.example">the example</a> or [a guide](https://target.example/guide). https://target.example www.target.example');
+  const out = await generateComment({ url: 'https://blog.example' }, { targetUrl: 'https://target.example', linkMethod: 'plain_text' });
+  assert.doesNotMatch(out, /https?:|www\.|<a|href|LINK:|\]\(/);
+  assert.match(out, /these tools/);
+  assert.match(out, /the example/);
+});

@@ -1,331 +1,49 @@
 <!DOCTYPE html>
 <html lang="zh">
-<head>
-  <meta charset="UTF-8" />
-  <title>博客评论外链管理器</title>
-  <link rel="stylesheet" href="panel.css" />
-</head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>外链工作台</title><link rel="stylesheet" href="panel.css"></head>
 <body>
-  <!-- 首页按真实业务顺序引导；旧数据与所有后台消息入口保持兼容 -->
-  <header class="tabs" id="tabs" aria-label="主要页面">
-    <button class="tab active" data-tab="home" data-i18n="tab_home">首页</button>
-    <button class="tab" data-tab="library" data-i18n="tab_library">资源</button>
-    <button class="tab" data-tab="assistant" data-i18n="tab_assistant">发布</button>
-    <button class="tab" data-tab="collect" data-i18n="tab_collect">发现</button>
-    <button class="tab" data-tab="logs" data-i18n="tab_logs">记录</button>
-  </header>
-
+  <header class="app-head"><div class="head-copy"><h1 id="app-title" data-i18n="workspaceName">外链工作台</h1><p id="app-subtitle" data-i18n="workspaceTagline">资源共用 · 项目独立</p><progress id="project-meter" max="100" value="0" hidden></progress></div><div id="project-head-actions" class="project-head-actions" hidden><button id="switch-project" class="text-button" data-i18n="switchProject">切换项目</button><button id="project-settings" class="text-button" data-i18n="projectSettings">项目设置</button><button id="show-history" class="text-button" data-i18n="projectResults">发布记录</button></div></header>
+  <nav id="navigation" aria-label="主要页面"><button data-view="projects" aria-current="page" data-i18n="tab_home">发布项目</button><button data-view="library" data-i18n="tab_library">资源库</button><button data-view="add" data-i18n="tab_collect">添加资源</button></nav>
   <main id="main">
-    <section id="view-home" class="view active">
-      <h1 class="page-title" data-i18n="homeTitle">给自己的网站找到外链机会</h1>
-      <p class="page-intro" data-i18n="homeIntro">先找到可留言的页面，再让 AI 准备内容；最后由你检查并决定是否提交。</p>
-      <div class="card home-summary">
-        <div><strong id="home-resources">0</strong><span data-i18n="homeResources">可用候选页面</span></div>
-        <div><strong id="home-published">0</strong><span data-i18n="homePublished">已确认提交</span></div>
-        <div><strong id="home-seeds">0</strong><span data-i18n="homeSeeds">发现的站长网站</span></div>
-      </div>
-      <div class="card flow-card">
-        <span class="flow-number">1</span><div class="flow-content">
-          <h2 data-i18n="homeFindTitle">找可以留链接的页面</h2>
-          <p data-i18n="homeFindDesc">已经有 CSV / Excel 清单？直接导入；没有清单，再到“发现”使用 Semrush。</p>
-          <button id="home-import" class="btn btn-primary" data-i18n="homeImport">导入资源清单</button>
-          <button id="home-discover" class="btn btn-ghost" data-i18n="homeDiscover">用 Semrush 寻找</button>
-        </div>
-      </div>
-      <div class="card flow-card">
-        <span class="flow-number">2</span><div class="flow-content">
-          <h2 data-i18n="homeChooseTitle">选择一条候选页面</h2>
-          <p data-i18n="homeChooseDesc">在资源里选一条，点“选择并打开”；插件会新开网页。候选不等于保证可发布。</p>
-          <button id="home-library" class="btn btn-outline" data-i18n="homeOpenLibrary">查看资源</button>
-        </div>
-      </div>
-      <div class="card flow-card">
-        <span class="flow-number">3</span><div class="flow-content">
-          <h2 data-i18n="homePublishTitle">AI 填好，你来确认</h2>
-          <p data-i18n="homePublishDesc">填写要推广的网站，点一次“生成并填表”；提交前一定检查评论和网址。</p>
-          <button id="home-publish" class="btn btn-outline" data-i18n="homeOpenPublish">打开发布助手</button>
-        </div>
-      </div>
-      <div id="home-next" class="next-hint" aria-live="polite"></div>
+    <section id="view-projects" class="view">
+      <div class="section-head"><div><h2 data-i18n="yourProjects">你的项目</h2><p data-i18n="projectsIntro">为每个推广网站保存独立的发布进度。</p></div><button id="new-project" class="button primary" data-i18n="projectNew">新建项目</button></div>
+      <div id="project-list" class="project-list"></div>
+      <div class="library-entry"><h3 data-i18n="growLibrary">扩充资源库</h3><p data-i18n="growLibraryHint">导入清单，或从同行网站寻找外链机会。</p><button class="text-button" data-go="add" data-i18n="addResourcesAction">添加资源</button></div>
     </section>
-
-    <!-- ===== 发现：两条入口分开，Semrush 条件与可选滚雪球说明清楚 ===== -->
-    <section id="view-collect" class="view">
-      <h1 class="page-title" data-i18n="discoverTitle">发现更多资源</h1>
-      <p class="page-intro" data-i18n="discoverIntro">有现成清单时先导入；Semrush 收集需要先在浏览器打开工具页。</p>
-      <div class="card flow-card">
-        <span class="flow-number">A</span><div class="flow-content">
-          <h2 data-i18n="discoverImportTitle">最快：导入已有清单</h2>
-          <p data-i18n="discoverImportDesc">CSV / XLSX 直接进入资源库，无需 Semrush；导入记录是候选，仍需检查。</p>
-          <button id="discover-import" class="btn btn-outline" data-i18n="homeImport">导入资源清单</button>
-        </div>
-      </div>
-      <h2 class="section-heading" data-i18n="discoverSemrushTitle">方式 B · 从同行网站收集</h2>
-      <p class="step-hint" data-i18n="discoverPrerequisite">开始前：先在浏览器打开 dash.3ue.co 的 Semrush 工具页；只读取页面，不模拟后台接口。</p>
-      <div class="form-row">
-        <label class="field-label" data-i18n="targetDomain">目标域名</label>
-        <div class="input-row">
-          <input type="text" id="collect-domain" placeholder="例如：example.com" spellcheck="false" />
-          <button id="btn-collect" class="btn btn-primary" data-i18n="startCollect">开始收集</button>
-        </div>
-        <details class="advanced"><summary data-i18n="discoverAdvanced">高级收集设置（通常无需修改）</summary>
-        <div class="input-row" style="margin-top:8px">
-          <label class="field-label" style="margin:0 8px 0 0" data-i18n="dataSource">数据来源</label>
-          <select id="collect-provider">
-            <option value="semrush">Semrush</option>
-            <option value="ahrefs">Ahrefs</option>
-          </select>
-          <label class="field-label" style="margin:0 8px 0 16px" data-i18n="pageDelay">翻页间隔(秒)</label>
-          <input type="number" id="page-delay-min" min="1" max="60" style="width:64px" />
-          <span style="margin:0 4px">–</span>
-          <input type="number" id="page-delay-max" min="1" max="60" style="width:64px" />
-        </div>
-        <div class="input-row" style="margin-top:8px">
-          <label class="field-label" style="margin:0 8px 0 0" data-i18n="pageAsFilter">页面 AS ≥</label>
-          <input type="number" id="min-ascore" min="0" max="100" style="width:64px" />
-          <span class="hint" style="margin-left:8px;align-self:center" data-i18n="pageAsFilterHint">低于该值的来源页面不入库</span>
-        </div>
-        </details>
-      </div>
-
-      <div class="card status-card" id="collect-card">
-        <div class="status-line">
-          <span class="dot" id="collect-dot"></span>
-          <span id="collect-phase" data-i18n="statusIdle">空闲中，输入域名开始收集</span>
-        </div>
-        <!-- 已发现外链：单独展示，右侧为导出按钮 -->
-        <div class="discovered-hero">
-          <span class="num" id="st-discovered">0</span>
-          <span class="lbl" data-i18n="stat_discovered">已发现外链</span>
-          <button id="btn-export-backlinks" class="btn btn-ghost btn-sm" style="margin-left:auto" data-i18n="exportBacklinks">导出收集数据 (CSV)</button>
-        </div>
-        <div class="step-hint" data-i18n="discoverAfterCollect">第 1 步：收集页面外链 → 第 2 步：分析哪些页面真的有表单。只有分析后才会进入资源库。</div>
-        <div class="btn-row" style="margin:12px 0; padding-top:12px; border-top:1px solid var(--input)">
-          <button id="btn-analyze" class="btn btn-primary btn-sm" data-i18n="startAnalysis">第 2 步：分析候选页面</button>
-        </div>
-        <div class="stats" id="collect-stats">
-          <div class="stat"><div class="num" id="st-analyzed">0</div><div class="lbl" data-i18n="stat_analyzed">已分析</div></div>
-          <div class="stat"><div class="num" id="st-queued">0</div><div class="lbl" data-i18n="stat_queued">队列中</div></div>
-          <div class="stat"><div class="num green" id="st-matched">0</div><div class="lbl" data-i18n="stat_matched">博客评论资源</div></div>
-        </div>
-        <div class="hint-line" data-i18n="matchedHint">命中的资源已存入“资源”页面</div>
-      </div>
-      <div class="card">
-        <h2 class="card-heading" data-i18n="discoverSnowballTitle">可选：从评论者网站再找资源</h2>
-        <p class="step-hint" data-i18n="discoverSnowballDesc">先提取评论者域名供你检查；自动递归默认关闭，开启后会持续访问 Semrush 和候选网页。</p>
-        <button id="btn-scan-seeds" class="btn btn-outline btn-sm" data-i18n="scanSeeds">从资源库提取评论者域名</button>
-        <div class="seed-line" id="collect-seeds" hidden></div>
-        <div id="seed-list" class="hint-line seed-list"></div>
-        <details class="advanced"><summary data-i18n="snowballAdvanced">高级：自动滚雪球（默认关闭）</summary>
-          <div class="input-row" style="margin-top:8px;align-items:center">
-            <label><input type="checkbox" id="snowball-enabled"> <span data-i18n="snowballEnable">自动滚雪球（需打开 Semrush 工具页）</span></label>
-            <label data-i18n="snowballDepth">深度</label>
-            <input id="snowball-depth" type="number" min="1" max="3" value="2" style="width:50px">
-          </div>
-        </details>
-      </div>
-    </section>
-
-    <!-- ===== 发布：填写目标 → 选择资源 → 一键准备 → 人工检查提交 ===== -->
-    <section id="view-assistant" class="view">
-      <h1 class="page-title" data-i18n="publishTitle">发布助手</h1>
-      <p class="page-intro" data-i18n="publishIntro">先填写要推广的网站，再选择工作方式。每页生成适合该页的内容，填好后由你确认。</p>
-      <button id="batch-return-projects" type="button" class="btn btn-outline btn-block" data-i18n="batchStop" hidden>停止并返回项目</button>
-      <div class="card" style="margin-top:0">
-        <div class="section-step" data-i18n="publishStepTask">① 选择要推广的网站项目</div>
-        <p class="step-hint" data-i18n="projectHint">选择已有项目继续，或新建项目。已发布记录按目标网址分别保留。</p>
-        <div class="project-toolbar">
-          <button id="project-new" class="btn btn-primary btn-sm" data-i18n="projectNew">＋ 新建项目</button>
-          <span id="project-active" class="project-active"></span>
-        </div>
-        <div id="project-list" class="project-list" aria-label="项目列表"></div>
-        <p id="project-running-hint" class="step-hint" data-i18n="projectRunningHint" hidden>连续准备时仍可查看项目进度；要切换项目，请先停止连续准备。</p>
-        <div id="project-progress" class="step-hint" aria-live="polite"></div>
-        <button id="project-save" class="btn btn-outline btn-block" data-i18n="projectSave">保存新项目</button>
-        <div class="asst-task-head" style="margin-top:14px">
-          <button id="asst-task-toggle" class="asst-task-toggle" title="展开/收起">▾</button>
-          <label class="field-label" style="margin:0" data-i18n="asstTask">当前任务</label>
-          <!-- 折叠时在标题行显示当前任务名，便于确认操作对象 -->
-          <span class="asst-task-name" id="asst-task-name" hidden></span>
-        </div>
-        <details class="advanced" id="project-templates"><summary data-i18n="projectTemplates">可选：从旧模板填充</summary>
-          <div class="form-row tpl-row" style="margin-top:10px">
-            <select id="asst-tpl"><option value="" data-i18n="tplSelect">选择模板填充…</option></select>
-            <button id="asst-tpl-save" class="btn btn-ghost btn-sm" data-i18n="tplSave">存为模板</button>
-            <button id="asst-tpl-del" class="btn btn-ghost btn-sm" data-i18n="delete" disabled>删除</button>
-          </div>
-        </details>
-        <!-- 任务详情：可被右上角按钮折叠/展开 -->
-        <div id="asst-task-body">
-          <div class="form-row task-target-first">
-            <label class="field-label" data-i18n="targetUrl">目标地址（你的外链指向的网址）</label>
-            <input type="text" id="at-url" placeholder="https://example.com" spellcheck="false" />
-          </div>
-          <div class="form-row">
-            <label class="field-label" data-i18n="taskName">任务名称</label>
-            <input type="text" id="at-name" placeholder="Canva" />
-          </div>
-          <div class="form-row">
-            <label class="field-label" data-i18n="siteIntro">网站介绍（一两句，供 AI 生成评论）</label>
-            <textarea id="at-intro" rows="2" data-i18n-ph="siteIntroPh"></textarea>
-          </div>
-          <div class="form-row">
-            <label class="field-label" data-i18n="mainKeyword">主关键词（AI 做同义词/前后缀变体作锚文本）</label>
-            <input type="text" id="at-keyword" data-i18n-ph="mainKeywordPh" />
-          </div>
-        </div>
-      </div>
-
-      <div class="publish-mode-heading" data-i18n="publishChooseMode">选择工作方式</div>
-      <div class="publish-mode-switch" role="group" aria-label="发布工作方式">
-        <button id="publish-mode-single" class="publish-mode-button active" type="button" aria-pressed="true" data-i18n="publishModeSingle">只处理一条</button>
-        <button id="publish-mode-sequence" class="publish-mode-button" type="button" aria-pressed="false" data-i18n="publishModeSequence">连续准备多条</button>
-      </div>
-      <p class="publish-mode-note" id="publish-mode-note" aria-live="polite"></p>
-
-      <div class="card" id="publish-single-resource">
-        <div class="section-step" data-i18n="publishStepResource">② 从资源列表选一条候选页面</div>
-        <p class="step-hint" data-i18n="publishResourceHint">点“查看资源”，再点某条“选择并打开”；插件会新开网页并返回发布页，不用提前打开网站。</p>
-        <button id="publish-open-library" class="btn btn-outline btn-sm" data-i18n="homeOpenLibrary">查看资源</button>
-        <label class="field-label" style="margin-top:12px" data-i18n="asstCurrentUrl">选中的网页（发布操作会作用于此页）</label>
-        <div class="asst-url" id="asst-url"></div>
-        <button id="asst-next" class="btn btn-ghost btn-block" data-i18n="asstNext">换一条未发布资源</button>
-      </div>
-      <div class="card status-card">
-        <div id="publish-single-prepare">
-          <div class="section-step" data-i18n="publishStepPrepare">③ 生成内容并填表，停在提交前</div>
-          <button id="asst-primary" class="btn btn-primary btn-block" data-i18n="publishPrepare">生成并填表（不会提交）</button>
-          <div id="asst-primary-hint" class="step-hint" aria-live="polite"></div>
-        </div>
-        <!-- 连续模式只自动打开、生成、填表；每条仍须人工确认 -->
-        <section id="publish-sequence-prepare" aria-labelledby="batch-title" hidden>
-          <div class="section-step" id="batch-title" data-i18n="publishBatchTitle">连续准备多条</div>
-          <p class="step-hint" data-i18n="publishBatchHint">启动后，插件逐条打开资源，为每个页面单独生成内容并填表；每条都等你确认，不会复用同一条评论。</p>
-          <button id="batch-start" class="btn btn-primary btn-block" data-i18n="batchStart">开始连续准备（自动生成并填表）</button>
-          <div id="batch-progress" class="batch-progress" role="status" aria-live="polite" hidden></div>
-          <button id="batch-resume" class="btn btn-outline btn-block" data-i18n="batchResume" hidden>重新打开本条并继续准备</button>
-          <div class="batch-controls" id="batch-controls" hidden>
-            <button id="batch-skip" class="btn btn-ghost btn-sm" data-i18n="batchSkip" disabled>跳过本条（不算已发）</button>
-            <button id="batch-stop" class="btn btn-outline btn-sm" data-i18n="batchStop" disabled>停止并返回项目</button>
-          </div>
+    <section id="view-workspace" class="view" hidden>
+      <div id="upcoming" class="upcoming" aria-label="待处理资源"></div>
+      <div id="current-empty" class="empty-state"><h2 id="workspace-empty-title" data-i18n="readyToPublish">开始处理资源</h2><p id="workspace-empty-description" data-i18n="continueWorkHint">从上次未完成的位置继续，已记录的资源自动跳过。</p><button id="start-project" class="button primary" data-i18n="continueResource">继续处理下一条</button><button class="text-button" data-go="library" data-i18n="chooseResource">从资源库挑选</button></div>
+      <div id="current-content" hidden>
+        <section class="resource-heading"><span class="current-section-label" data-i18n="workingOnHeading">正在处理</span><div class="resource-top"><strong id="resource-host"></strong><div class="resource-heading-actions"><button id="annotate-current" class="text-button" data-i18n="resourceAnnotations">资源标注</button><button id="open-resource" class="text-button" data-i18n="openPage">打开网页</button></div></div><p id="resource-url" class="resource-url"></p><div id="current-resource-traits" class="resource-traits"></div><p id="current-resource-note" class="resource-note" hidden></p><p id="resource-status" class="resource-status" role="status" aria-live="polite"></p></section>
+        <div class="content-tabs" role="tablist" aria-label="资源内容"><button id="tab-comment" role="tab" aria-selected="true" aria-controls="content-comment" data-i18n="commentTab">评论</button><button id="tab-article" role="tab" aria-selected="false" aria-controls="content-article" data-i18n="articleTab">文章信息</button></div>
+        <section id="content-comment" role="tabpanel" aria-labelledby="tab-comment">
+          <div class="editor-actions"><button id="prepare" class="button primary" data-i18n="draftAndFill">生成并填表</button><button id="cancel-prepare" class="text-button" data-i18n="stopPreparing" hidden>停止准备</button><button id="copy-comment" class="text-button" data-i18n="copy">复制</button><div class="menu-wrap"><button id="retry-menu-button" class="text-button" aria-expanded="false" aria-controls="retry-menu" data-i18n="retryActions">重试步骤</button><div id="retry-menu" class="tool-menu" hidden><button data-step="checkForm" data-i18n="stepCheckForm">检测并定位评论框</button><button data-step="detectForm" data-i18n="stepDetect">AI 识别评论表单</button><button data-step="summarize" data-i18n="stepSummarize">获取标题与摘要</button><button data-step="genComment" data-i18n="stepGen">重新生成评论</button><button data-step="fill" data-i18n="stepFill">填写表单</button></div></div></div>
+          <label class="sr-only" for="comment-editor" data-i18n="fieldComment">评论内容</label><div id="comment-editor" role="textbox" aria-multiline="true" aria-label="评论内容" contenteditable="true" data-i18n-ph="commentDraftPh" data-placeholder="生成后可检查、修改评论"></div>
+          <div id="translation-section" class="translation-section" hidden><h3 data-i18n="translationTitle">中文译文</h3><p id="comment-translation"></p></div>
+          <div id="identity-fields" class="identity-fields" hidden></div>
         </section>
-        <div class="status-line">
-          <span class="dot" id="asst-dot"></span>
-          <span id="asst-status"></span>
-        </div>
-        <details class="advanced" id="publish-step-options"><summary data-i18n="publishAdvanced">进阶：单独重试某一步</summary>
-          <div class="asst-steps" style="margin-top:10px">
-            <button class="btn btn-sm asst-step" data-step="summarize" data-i18n="stepSummarize">获取标题与摘要</button>
-            <button class="btn btn-sm asst-step" data-step="genComment" data-i18n="stepGen">AI 生成评论</button>
-            <button class="btn btn-sm asst-step" data-step="detectForm" data-i18n="stepDetect">AI 识别评论表单</button>
-            <button class="btn btn-sm asst-step" data-step="fill" data-i18n="stepFill">自动填写表单</button>
-          </div>
-        </details>
-        <!-- 摘要区 + 评论字段区：由 renderAssistant 按 snap.publish.manual 动态填充（各带复制按钮） -->
-        <div id="asst-fields"></div>
-        <div class="section-step review-heading" data-i18n="publishStepReview">最后：检查网页并自行提交</div>
-        <p class="step-hint" data-i18n="publishReviewHint">插件不会替你点击网页的提交按钮。请在网页上提交并核对结果，再回来记录。</p>
-        <div class="btn-row asst-decide">
-          <button id="asst-skip" class="btn btn-ghost" data-i18n="asstSkip">跳过本条（不算已发）</button>
-          <button id="asst-confirm-published" class="btn btn-success" data-i18n="asstConfirmPublished">已在网页提交，记为已发</button>
-        </div>
-        <p id="asst-confirm-hint" class="step-hint" data-i18n="asstConfirmHint">仅在网页显示发布成功或等待审核、且你亲自核对后点击；此按钮只记账，不会提交网页。</p>
-        <p id="asst-sequence-unconfirmed" class="step-hint" data-i18n="asstConfirmUncertain" hidden>页面结果不确定时先不要记为已发。可停止连续准备，稍后核实；跳过不会记账。</p>
-        <details class="advanced"><summary data-i18n="publishTools">更多资源操作</summary>
-        <div class="input-row" style="margin-top:10px">
-          <button id="asst-locate" class="btn btn-outline" data-i18n="asstLocate">定位同行网站</button>
-          <input type="text" id="asst-locate-domain" spellcheck="false" data-i18n-ph="asstLocateDomainPh" />
-        </div>
-        <button id="asst-add-resource" class="btn btn-outline btn-block" data-i18n="asstAddResource" data-i18n-title="asstAddResourceHint">将当前资源添加到资源库</button>
-        <!-- 标记无效资源：改 analysis 记录 enabled=false（不删数据） -->
-        <button id="asst-disable" class="btn btn-outline btn-block" style="margin-top:6px" data-i18n="asstMarkInvalid" disabled>标记为无效资源</button>
-        <p class="step-hint" id="asst-disable-hint" role="status">只停用当前网页，不删除资源或已发记录；要恢复请到资源页启用。</p>
-        <!-- 手动打开网页时也可登记历史；需人工核对，绝不代替网页提交 -->
-        <button id="asst-mark-published" class="btn btn-outline btn-block" style="margin-top:6px" data-i18n="asstMarkPublished" data-i18n-title="asstMarkPublishedHint">核对后标注为已发过</button>
-        <!-- 上次发布备注：给最近一次人工确认的记录打标记，与当前标签页无关 -->
-        <div class="form-row" id="asst-note-row" style="margin-top:6px">
-          <label class="field-label" data-i18n="asstNoteLabel">上次发布备注</label>
-          <div class="input-row">
-            <input type="text" id="asst-note" spellcheck="false" />
-            <button id="asst-note-save" class="btn btn-primary btn-sm" data-i18n="asstNoteSave">备注</button>
-          </div>
-        </div>
-        </details>
+        <section id="content-article" role="tabpanel" aria-labelledby="tab-article" hidden><h3 id="article-title"></h3><p id="article-summary" class="article-summary"></p><div class="locate-row"><input id="locate-domain" type="text" data-i18n-ph="asstLocateDomainPh" aria-label="同行域名"><button id="locate-link" class="button secondary" data-i18n="asstLocate">定位同行网站</button></div></section>
       </div>
     </section>
-
-    <!-- ===== 日志 ===== -->
-    <section id="view-logs" class="view">
-      <div class="row-between">
-        <div class="log-title-row">
-          <h2 class="section-title" data-i18n="logsTitle">运行日志</h2>
-          <label class="log-switch" data-i18n-title="logSwitchTitle" title="开启后记录运行日志，关闭则直接丢弃">
-            <input type="checkbox" id="log-enabled" checked />
-            <span class="slider"></span>
-            <span class="log-switch-label" data-i18n="logSwitch">记录日志</span>
-          </label>
-        </div>
-        <div style="display:flex;gap:6px">
-          <button id="btn-copy-logs" class="btn btn-ghost btn-sm" data-i18n="copyLogs">一键复制</button>
-          <button id="btn-clear-logs" class="btn btn-ghost btn-sm" data-i18n="clearLogs">清空日志</button>
-        </div>
-      </div>
-      <div id="log-list" class="log-list"></div>
-      <div class="empty" id="logs-empty" data-i18n="noLogs">暂无日志</div>
+    <section id="view-library" class="view" hidden>
+      <div class="section-head"><div><h2 data-i18n="libraryTitle">资源库</h2><p data-i18n="libraryShared">所有项目共用，失效状态同步。</p></div><button class="button primary" data-go="add" data-i18n="addResourcesAction">添加资源</button></div>
+      <label class="sr-only" for="resource-search" data-i18n="resSearchLabel">搜索资源</label><input id="resource-search" type="search" data-i18n-ph="resSearchPh" placeholder="搜索域名或网址">
+      <div class="list-filters"><select id="resource-filter" aria-label="资源验证状态"><option value="unverified" data-i18n="resourceUnverified">待验证</option><option value="verified" data-i18n="resourceVerified">已验证</option><option value="invalid" data-i18n="resDisabled">已失效</option><option value="all" data-i18n="filterAll">全部</option></select><select id="resource-requirement" aria-label="资源发布条件"><option value="all" data-i18n="allResourceRequirements">不限发布条件</option><option value="login" data-i18n="resourceLogin">需登录</option><option value="captcha" data-i18n="resourceCaptcha">需验证码</option><option value="moderation" data-i18n="resourceModeration">需审核</option></select><span id="resource-count" class="meta"></span><button id="export-resources" class="text-button" data-i18n="exportCSV">导出 CSV</button></div>
+      <p id="library-context" class="scope-hint"></p><div id="resource-list"></div><button id="more-resources" class="button secondary full" data-i18n="showMore" hidden>加载更多</button>
     </section>
-
-    <!-- ===== 资源库 ===== -->
-    <section id="view-library" class="view">
-      <h1 class="page-title" data-i18n="libraryTitle">候选资源</h1>
-      <p class="page-intro" data-i18n="libraryIntro">这里只是“可能可以留言”的页面，不是已经获得的外链。检查后再决定是否提交。</p>
-      <button id="library-import-primary" class="btn btn-primary btn-block" style="margin:0 0 14px" data-i18n="homeImport">导入资源清单</button>
-      <label class="field-label" for="res-search" data-i18n="resSearchLabel">搜索资源网址或同行网站</label>
-      <input type="search" id="res-search" data-i18n-ph="resSearchPh" placeholder="输入域名或网址筛选" autocomplete="off" />
-      <div class="chips" id="type-chips">
-        <button class="chip active" data-type="all" data-i18n="filterAll">全部</button>
-        <button class="chip" data-type="blog_comment" data-i18n="type_blog_comment">博客评论</button>
-        <button class="chip" data-type="profile" data-i18n="type_profile">个人主页</button>
-      </div>
-      <div class="chips" id="status-chips">
-        <button class="chip" data-status="ready" data-i18n="st_ready">可发布</button>
-        <button class="chip" data-status="published" data-i18n="st_published">已发布</button>
-        <button class="chip" data-status="failed" data-i18n="st_failed">失败</button>
-        <button class="chip" data-status="captcha" data-i18n="st_captcha">有验证码</button>
-        <button class="chip" data-status="disabled" data-i18n="resDisabled">已停用</button>
-      </div>
-      <div class="count-row">
-        <div class="count-line" id="res-count">共 0 条资源</div>
-        <label class="bulk-toggle" for="res-toggle-all"><input type="checkbox" id="res-toggle-all" data-i18n-title="resToggleAll" title="启用全部 / 停用全部"><span data-i18n="resToggleAll">启用全部 / 停用全部</span></label>
-      </div>
-      <div id="res-list" class="res-list"></div>
-      <div class="empty" id="res-empty" data-i18n="noResources">暂无资源：可导入 CSV / XLSX，或去“发现”查找。</div>
-      <div class="input-row" style="margin-top:8px">
-        <button id="btn-import-resources" class="btn btn-outline" data-i18n="importResources" data-i18n-title="importResourcesHint">导入资源清单 (CSV/XLSX)</button>
-        <button id="btn-export-csv" class="btn btn-outline" data-i18n="exportCSV">导出 CSV</button>
-      </div>
-      <input type="file" id="import-file" accept=".csv,.tsv,.txt,.xlsx" hidden />
+    <section id="view-add" class="view" hidden>
+      <section class="add-section"><span class="eyebrow" data-i18n="importEyebrow">已有资源清单</span><h2 data-i18n="importHeading">直接导入，所有项目共用</h2><p data-i18n="importIntro">支持 CSV、TSV 和 Excel。导入后可以逐条检查、发布。</p><button id="import-resources" class="button primary" data-i18n="homeImport">导入资源清单</button><input id="import-file" type="file" accept=".csv,.tsv,.txt,.xlsx" hidden></section>
+      <section class="add-section"><span class="eyebrow" data-i18n="discoverEyebrow">还没有资源</span><h2 data-i18n="discoverHeading">从同行网站寻找</h2><p data-i18n="semrushSetup">先通过 dash.3ue.com 打开 Semrush，并保持工具页已登录。</p><label for="collect-domain" data-i18n="peerDomain">同行网站域名</label><input id="collect-domain" placeholder="example.com" type="text" spellcheck="false"><div class="action-row"><button id="start-collect" class="button primary" data-i18n="collectLinks">收集外链</button><button id="start-analysis" class="button secondary" data-i18n="analyzePages">分析并加入资源库</button></div><p id="collect-status" class="scope-hint" role="status"></p><div id="collect-counts" class="collect-counts"></div><div class="action-row"><button id="collect-options" class="text-button" data-i18n="collectionOptions">收集选项</button><button id="export-backlinks" class="text-button" data-i18n="exportBacklinks">导出收集数据</button><button id="scan-seeds" class="text-button" data-i18n="scanSeeds">提取评论者域名</button></div></section>
+      <section class="add-section"><h2 data-i18n="saveCurrentPage">把当前网页加入资源库</h2><p data-i18n="saveCurrentPageHint">在浏览器中打开候选网页，再保存；不会记作已发布。</p><label for="manual-domain" data-i18n="resourceSource">来源站点域名</label><input id="manual-domain" type="text" placeholder="example.com"><button id="add-current-resource" class="button secondary" data-i18n="asstAddResource">将当前资源添加到资源库</button></section>
     </section>
   </main>
-
-  <!-- 页脚 -->
-  <footer class="footer">
-    <button id="btn-settings" class="footer-link" data-i18n="settings">设置 AI</button>
-    <span class="sep">|</span>
-    <details class="footer-advanced"><summary data-i18n="footerAdvanced">更多</summary>
-      <div class="footer-menu">
-        <button id="btn-reload" class="footer-link" data-i18n="devReloadShort" data-i18n-title="devReload">重载插件</button>
-        <button id="btn-clear-data" class="footer-link danger" data-i18n="clearData">清空数据</button>
-      </div>
-    </details>
-    <span class="spacer"></span>
-    <select id="lang-select">
-      <option value="zh">中文</option>
-      <option value="en">English</option>
-    </select>
-  </footer>
-
-  <div id="toast" hidden></div>
-
-  <script type="module" src="panel.js"></script>
+  <section id="result-dock" class="result-dock" aria-label="记录发布结果" hidden><div class="dock-title"><h2 data-i18n="projectPublicationState">本项目发布状态</h2><span id="dock-saving" class="meta" aria-live="polite"></span></div><div id="outcome-options" class="outcome-options" role="group" aria-label="发布结果"><button data-outcome="ok" aria-pressed="false" data-i18n="resultOk">成功</button><button data-outcome="pending" aria-pressed="false" data-i18n="resultPending">待审核</button><button data-outcome="failed" aria-pressed="false" data-i18n="resultFailed">失败</button></div><label class="sr-only" for="result-note" data-i18n="resultNoteLabel">发布结果备注</label><input id="result-note" type="text" data-i18n-ph="resultNotePh" placeholder="添加备注（选填）"><div class="dock-actions"><button id="save-next" class="button primary" data-i18n="saveAndNext" disabled>保存，下一条</button><button id="skip-next" class="button secondary" data-i18n="skipAndNext">跳过，下一条</button></div><div class="dock-foot"><button id="invalidate-resource" class="text-button danger" data-i18n="invalidResource">资源失效</button><span data-i18n="invalidGlobalHint">所有项目停用</span><span class="dock-help" data-i18n="manualPublishHint">请在网页提交后记录结果</span></div></section>
+  <footer id="app-footer"><button id="settings" class="text-button" data-i18n="settings">AI 设置</button><button id="activity" class="text-button" data-i18n="logsTitle">运行日志</button><button id="reload" class="text-button" data-i18n="devReloadShort">重载插件</button><select id="language" aria-label="界面语言"><option value="zh">中文</option><option value="en">English</option></select></footer>
+  <dialog id="resource-annotations-dialog"><form id="resource-annotations-form"><div class="dialog-head"><h2 data-i18n="resourceAnnotations">资源标注</h2><button type="button" data-close="resource-annotations-dialog" class="text-button" data-i18n="close">关闭</button></div><p id="annotation-resource-url" class="annotation-url"></p><p class="scope-hint" data-i18n="annotationsScope">这些是链接本身的情况，所有项目共用，不会修改本次发布结果。</p><label class="check-label"><input id="annotation-verified" type="checkbox"><span data-i18n="resourceHumanVerified">已人工验证过此资源</span></label><p class="scope-hint" data-i18n="resourceTagsHelp"></p><label for="annotation-login" data-i18n="loginRequirement">是否需要登录</label><select id="annotation-login"><option value="unknown" data-i18n="resourceUnknown">尚未确认</option><option value="yes" data-i18n="requirementYes">需要</option><option value="no" data-i18n="requirementNo">不需要</option></select><label for="annotation-captcha" data-i18n="captchaRequirement">是否需要验证码</label><select id="annotation-captcha"><option value="unknown" data-i18n="resourceUnknown">尚未确认</option><option value="yes" data-i18n="requirementYes">需要</option><option value="no" data-i18n="requirementNo">不需要</option></select><label for="annotation-moderation" data-i18n="moderationRequirement">评论是否需要审核</label><select id="annotation-moderation"><option value="unknown" data-i18n="resourceUnknown">尚未确认</option><option value="yes" data-i18n="requirementYes">需要</option><option value="no" data-i18n="requirementNo">不需要</option></select><label for="annotation-note" data-i18n="resourceNoteLabel">资源备注（所有项目共用）</label><textarea id="annotation-note" rows="3" maxlength="1000" data-i18n-ph="resourceNotePh" placeholder="例如：需邮箱验证、通常两天审核"></textarea><button id="save-resource-annotations" type="submit" class="button primary full" data-i18n="saveResourceAnnotations">保存资源标注</button></form></dialog>
+  <dialog id="project-dialog"><form id="project-form"><div class="dialog-head"><h2 id="project-dialog-title" data-i18n="projectNew">新建项目</h2><button type="button" data-close="project-dialog" class="text-button" data-i18n="close">关闭</button></div><label for="project-name" data-i18n="projectNameLabel">项目名称</label><input id="project-name" required maxlength="80"><label for="project-url" data-i18n="targetUrl">推广网址</label><input id="project-url" type="url" required placeholder="https://example.com"><label for="project-intro" data-i18n="siteIntro">网站介绍</label><textarea id="project-intro" rows="3"></textarea><label for="project-keyword" data-i18n="mainKeyword">主关键词</label><input id="project-keyword"><p class="scope-hint" data-i18n="projectDataHint">发布结果按推广网址独立保存，资源库共用。</p><button id="save-project" class="button primary full" data-i18n="saveProjectAction">保存项目</button></form></dialog>
+  <dialog id="history-dialog"><div class="dialog-head"><h2 data-i18n="projectResults">发布记录</h2><button data-close="history-dialog" class="text-button" data-i18n="close">关闭</button></div><div id="history-list"></div><button id="more-history" class="button secondary full" data-i18n="showMore" hidden>加载更多</button></dialog>
+  <dialog id="logs-dialog"><div class="dialog-head"><h2 data-i18n="logsTitle">运行日志</h2><button data-close="logs-dialog" class="text-button" data-i18n="close">关闭</button></div><div class="action-row"><button id="copy-logs" class="text-button" data-i18n="copyLogs">复制日志</button><button id="clear-logs" class="text-button" data-i18n="clearLogs">清空日志</button><label><input id="log-enabled" type="checkbox"> <span data-i18n="logSwitch">记录日志</span></label></div><div id="log-list"></div></dialog>
+  <dialog id="collect-dialog"><div class="dialog-head"><h2 data-i18n="collectionOptions">收集选项</h2><button data-close="collect-dialog" class="text-button" data-i18n="close">关闭</button></div><label for="delay-min" data-i18n="pageDelay">翻页间隔（秒）</label><div class="action-row"><input id="delay-min" type="number" min="1" max="60" aria-label="最小间隔"><input id="delay-max" type="number" min="1" max="60" aria-label="最大间隔"></div><label for="min-ascore" data-i18n="pageAsFilter">页面 AS 下限</label><input id="min-ascore" type="number" min="0" max="100"><label class="check-label"><input id="snowball-enabled" type="checkbox"><span data-i18n="snowballEnable">自动滚雪球</span></label><label for="snowball-depth" data-i18n="snowballDepth">深度</label><input id="snowball-depth" type="number" min="1" max="3" value="2"><button id="save-collect-options" class="button primary full" data-i18n="saved">保存</button></dialog>
+  <div id="toast" role="status" hidden></div><script type="module" src="panel.js"></script>
 </body>
 </html>

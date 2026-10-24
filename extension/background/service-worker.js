@@ -4,9 +4,9 @@
 import {
   load, getState, save, clearAll, addLog, domainOf,
 } from '../lib/storage.js';
-import { backlinksCsv, sleep } from '../lib/util.js';
+import { backlinksCsv, sleep, isPublishPageReady, resourceAnnotationMap, resourceCommentLinkMap } from '../lib/util.js';
 import { idbGet, idbGetDomain, idbGetAll, idbPut, idbPutAll, idbDelete } from '../lib/idb.js';
-import { projectId, projectEditTarget, projectProgress } from '../lib/projects.js';
+import { projectId, projectEditTarget, projectProgress, projectResourceResults } from '../lib/projects.js';
 import { CollectController } from './collect.js';
 import { PublishAssistant } from './publish.js';
 import { testKey } from '../lib/openrouter.js';
@@ -36,6 +36,16 @@ function taskTargetUrl(st = getState()) {
   return (st.assistantTask && st.assistantTask.targetUrl) || st.settings.identity.website || '';
 }
 
+async function updateAssistantTask(task) {
+  const st = getState();
+  if (['targetUrl', 'siteIntro', 'mainKeyword'].some((k) => (task[k] || '') !== (st.assistantTask[k] || ''))) {
+    if (publish) await publish.cancelOperation();
+    st.publishRuntime = null;
+  }
+  st.assistantTask = task;
+  await save('assistantTask', 'publishRuntime');
+}
+
 /** 「已发布」按当前任务判定：published 表中存在 [url, 当前任务目标地址] 记录才算已发布 */
 function publishedUrlSet(published, st) {
   const target = taskTargetUrl(st);
@@ -54,6 +64,9 @@ async function snapshot() {
     idbGetAll('projectSkips').catch(() => []),
   ]);
   const publishedUrls = publishedUrlSet(published, st);
+  const annotations = resourceAnnotationMap(analysis);
+  const commentLinks = resourceCommentLinkMap(analysis);
+  const projectResults = projectResourceResults(published, skips, taskTargetUrl(st));
   const hits = analysis
     .filter((r) => r && r.url && VALID_STATUSES.includes(r.status))
     .sort((a, b) => (b.checkedAt || 0) - (a.checkedAt || 0)); // 新命中的在前
@@ -66,6 +79,10 @@ async function snapshot() {
         domain: domainOf(r.url),
         type: r.type === 'profile' ? 'profile' : 'blog_comment',
         status: r.status,
+        annotations: annotations.get(r.url),
+        commentLinks: commentLinks.get(r.url) || null,
+        projectStatus: projectResults.get(r.url)?.status || 'unprocessed',
+        projectNote: projectResults.get(r.url)?.note || '',
         enabled: r.enabled !== false, // 旧数据无该字段，默认启用
         published: publishedUrls.has(r.url),
         checkedAt: r.checkedAt,
@@ -94,12 +111,21 @@ async function snapshot() {
     // 助手页顶部「当前任务」配置（目标地址/网站介绍/主关键词）
     assistantTask: { ...st.assistantTask },
     projects: projectProgress(projects, published, analysis, skips),
+    projectHistory: [
+      ...published.filter((r) => projectId(r.targetUrl) === projectId(taskTargetUrl(st))),
+      ...skips.filter((r) => projectId(r.targetUrl) === projectId(taskTargetUrl(st)))
+        .filter((r) => !published.some((p) => p.url === r.url && projectId(p.targetUrl) === projectId(r.targetUrl)))
+        .map((r) => ({ ...r, status: r.status || 'skipped' })),
+    ].sort((a, b) => new Date(b.publishedAt || b.skippedAt || 0) - new Date(a.publishedAt || a.skippedAt || 0)),
     // 助手页（对当前激活标签页的人工交互）所需的全部数据随快照下发：uiStatus.key 由面板经
     // i18n 翻译，动态错误文本用 uiStatus.text；manual 里 name/email 从 identity 展开。
     // 面板按 publish.resourceUrl 与当前激活标签页 URL 是否一致决定字段区与 Submit/Skip 是否生效
     publish: st.publishRuntime
       ? {
           resourceUrl: st.publishRuntime.resourceUrl,
+          tabId: st.publishRuntime.tabId,
+          pageDocumentId: st.publishRuntime.pageDocumentId || '',
+          sourceUrl: st.publishRuntime.sourceUrl || st.publishRuntime.resourceUrl,
           stage: st.publishRuntime.stage,
           refDomain: st.publishRuntime.refDomain || '',
           uiStatus: st.publishRuntime.uiStatus || null,
@@ -110,6 +136,7 @@ async function snapshot() {
               sumTitle: m.sumTitle || '', summary: m.summary || '', artLang: m.artLang || '',
               comment: m.comment || '', translation: m.translation || '',
               formDetected: !!m.form, formKind: m.formKind || '',
+              commentPolicy: m.commentPolicy || '',
               name: id.name || '', email: id.email || '',
             };
           })(),
@@ -262,12 +289,11 @@ async function handleMessage(msg, sender) {
       const id = projectId(msg.targetUrl);
       if (!id) return { ok: false, error: '请填写有效的 http(s) 目标网址' };
       const previous = await idbGet('projects', id);
-      const row = { id, name: (msg.name || '').trim() || new URL(id).hostname,
+      const row = { ...(previous || {}), id, name: (msg.name || '').trim() || new URL(id).hostname,
         targetUrl: id, siteIntro: (msg.siteIntro || '').trim(), mainKeyword: (msg.mainKeyword || '').trim(),
         mode: previous?.mode || 'single', updatedAt: Date.now() };
       await idbPut('projects', row);
-      getState().assistantTask = { name: row.name, targetUrl: row.targetUrl, siteIntro: row.siteIntro, mainKeyword: row.mainKeyword };
-      await save('assistantTask');
+      await updateAssistantTask({ name: row.name, targetUrl: row.targetUrl, siteIntro: row.siteIntro, mainKeyword: row.mainKeyword });
       broadcast();
       return { ok: true, snapshot: await snapshot() };
     }
@@ -280,9 +306,8 @@ async function handleMessage(msg, sender) {
       const row = { ...old, name: (msg.name || '').trim() || new URL(id).hostname,
         siteIntro: (msg.siteIntro || '').trim(), mainKeyword: (msg.mainKeyword || '').trim(), updatedAt: Date.now() };
       await idbPut('projects', row);
-      getState().assistantTask = { name: row.name, targetUrl: row.targetUrl,
-        siteIntro: row.siteIntro, mainKeyword: row.mainKeyword };
-      await save('assistantTask');
+      await updateAssistantTask({ name: row.name, targetUrl: row.targetUrl,
+        siteIntro: row.siteIntro, mainKeyword: row.mainKeyword });
       broadcast();
       return { ok: true, snapshot: await snapshot() };
     }
@@ -298,33 +323,35 @@ async function handleMessage(msg, sender) {
     case 'selectProject': {
       const row = await idbGet('projects', projectId(msg.id));
       if (!row) return { ok: false, error: '项目不存在' };
-      getState().assistantTask = { name: row.name, targetUrl: row.targetUrl,
-        siteIntro: row.siteIntro || '', mainKeyword: row.mainKeyword || '' };
-      await save('assistantTask');
+      await updateAssistantTask({ name: row.name, targetUrl: row.targetUrl,
+        siteIntro: row.siteIntro || '', mainKeyword: row.mainKeyword || '' });
       broadcast();
       return { ok: true, snapshot: await snapshot() };
     }
 
     // ---- 助手页「当前任务」配置（生成的评论内嵌链接吃这里的 targetUrl/siteIntro/mainKeyword）----
     case 'setAssistantTask': {
-      getState().assistantTask = {
+      await updateAssistantTask({
         name: (msg.name || '').trim(),
         targetUrl: (msg.targetUrl || '').trim(),
         siteIntro: (msg.siteIntro || '').trim(),
         mainKeyword: (msg.mainKeyword || '').trim(),
-      };
-      await save('assistantTask');
+      });
       broadcast();
       return { ok: true, snapshot: await snapshot() };
     }
 
     // 资源库：直接读 IndexedDB analysis 表，取命中结论（ready/captcha，验证码资源也算命中）的记录（不经内存态）
     case 'getLibraryResources': {
-      const [rows, published] = await Promise.all([
+      const [rows, published, skips] = await Promise.all([
         idbGetAll('analysis').catch(() => []),
         idbGetAll('published').catch(() => []),
+        idbGetAll('projectSkips').catch(() => []),
       ]);
       const publishedUrls = publishedUrlSet(published);
+      const annotations = resourceAnnotationMap(rows);
+      const commentLinks = resourceCommentLinkMap(rows);
+      const results = projectResourceResults(published, skips, taskTargetUrl());
       const resources = rows
         .filter((r) => r && r.url && VALID_STATUSES.includes(r.status))
         .sort((a, b) => (b.checkedAt || 0) - (a.checkedAt || 0)) // 新命中的在前
@@ -334,11 +361,32 @@ async function handleMessage(msg, sender) {
           targetDomain: r.targetDomain,
           type: r.type === 'profile' ? 'profile' : 'blog_comment', // 分析阶段目前只产生 blog_comment；导入清单可能带 profile
           status: r.status,
+          annotations: annotations.get(r.url),
+          commentLinks: commentLinks.get(r.url) || null,
+          projectStatus: results.get(r.url)?.status || 'unprocessed',
+          projectNote: results.get(r.url)?.note || '',
           enabled: r.enabled !== false, // 旧数据无该字段，默认启用
           published: publishedUrls.has(r.url), // 对当前任务目标地址发布过才算已发布
           checkedAt: r.checkedAt,
         }));
       return { ok: true, resources };
+    }
+
+    case 'setResourceAnnotations': {
+      if (!/^https?:\/\//i.test(msg.url || '')) return { ok: false, error: '资源网址无效' };
+      const patch = msg.annotations || {};
+      if ((patch.login !== undefined && !['unknown', 'yes', 'no'].includes(patch.login))
+        || !['verified', 'unverified'].includes(patch.verification)
+        || !['unknown', 'yes', 'no'].includes(patch.captcha)
+        || !['unknown', 'yes', 'no'].includes(patch.moderation)) return { ok: false, error: '资源标注选项无效' };
+      const rows = await idbGetAll('analysis');
+      const matches = rows.filter((r) => r.url === msg.url);
+      if (!matches.length) return { ok: false, error: '此网页尚未加入资源库，请先添加' };
+      const annotations = { login: patch.login ?? resourceAnnotationMap(matches).get(msg.url)?.login ?? 'unknown', verification: patch.verification, captcha: patch.captcha, moderation: patch.moderation,
+        note: String(patch.note || '').trim().slice(0, 1000), updatedAt: Date.now() };
+      await idbPutAll('analysis', matches.map((r) => ({ ...r, annotations })));
+      broadcast();
+      return { ok: true, snapshot: await snapshot() };
     }
 
     // 资源清单导入（面板解析 CSV/XLSX 后把行数据交给后台）：按 [targetDomain, url] upsert 进 analysis 表；
@@ -347,6 +395,8 @@ async function handleMessage(msg, sender) {
       const rows = Array.isArray(msg.rows) ? msg.rows : [];
       if (!rows.length) return { ok: false, error: '清单里没有可导入的资源' };
       const existing = await idbGetAll('analysis').catch(() => []);
+      const sharedAnnotations = resourceAnnotationMap(existing);
+      const sharedCommentLinks = resourceCommentLinkMap(existing);
       const oldByKey = new Map(existing.map((r) => [`${r.targetDomain}\u0000${r.url}`, r]));
       const now = Date.now();
       const toWrite = rows.map((r) => {
@@ -360,6 +410,8 @@ async function handleMessage(msg, sender) {
           reason: r.reason || '导入资源清单',
           checkedAt: (old && old.checkedAt) || now,
           enabled: old ? old.enabled !== false : true,
+          ...(sharedAnnotations.has(r.url) ? { annotations: sharedAnnotations.get(r.url) } : {}),
+          ...(sharedCommentLinks.has(r.url) ? { commentLinks: sharedCommentLinks.get(r.url) } : {}),
         };
         for (const k of ['linkStrategy', 'linkFormat', 'hasUrlField']) {
           if (r[k]) row[k] = r[k];
@@ -567,6 +619,7 @@ async function handleMessage(msg, sender) {
       return await publish.markAsPublished(msg.domain, {
         resourceUrl: msg.resourceUrl, expectedTabId: msg.expectedTabId, expectedTargetUrl: msg.expectedTargetUrl,
         requirePrepared: msg.requirePrepared,
+        status: msg.status, note: msg.note,
       });
     }
 
@@ -583,17 +636,37 @@ async function handleMessage(msg, sender) {
 
     case 'pub:step': {
       // 助手页的步骤按钮：获取标题与摘要 / 识别表单 / 生成评论 / 填写表单（对当前激活标签页）
-      return await publish.onStep(msg.step, msg.expectedTabId);
+      return await publish.onStep(msg.step, msg.expectedTabId, msg.operationId, msg.expectedUrl, msg.sourceUrl, msg.expectedTargetUrl, msg.expectedDocumentId);
+    }
+
+    case 'pub:cancel':
+      return await publish.cancelOperation(msg.operationId, msg.resourceUrl, msg.expectedTabId);
+
+    case 'pub:ready': {
+      const tab = await publish.activeTab();
+      if (!tab || tab.id !== msg.expectedTabId) return { ok: false, error: '当前标签页已切换' };
+      const page = await publish.pageState(tab.id);
+      return { ok: true, ...page, ready: isPublishPageReady(page, msg) };
+    }
+
+    case 'pub:updateComment': {
+      const rt = getState().publishRuntime;
+      if (!rt || rt.tabId !== msg.expectedTabId || rt.resourceUrl !== msg.resourceUrl
+        || projectId(msg.targetUrl) !== projectId(taskTargetUrl())) return { ok: false, error: '项目或页面已改变' };
+      rt.manual.comment = String(msg.comment || '').trim();
+      rt.manual.translation = '';
+      await save('publishRuntime');
+      return { ok: true };
     }
 
     case 'pub:openResource': {
       // 资源页选中一条：在新标签页打开，不要求原标签页是普通网页
-      return await publish.openResource(msg.url, msg.refDomain);
+      return await publish.openResource(msg.url, msg.refDomain, msg.operationId);
     }
 
     case 'pub:navigate': {
       // 批量准备：在已打开的网页标签页逐条导航（同行域名随消息带上）
-      return await publish.navigateTo(msg.url, msg.refDomain, msg.expectedTabId);
+      return await publish.navigateTo(msg.url, msg.refDomain, msg.expectedTabId, msg.operationId);
     }
 
     case 'pickNextResource': {
@@ -606,7 +679,14 @@ async function handleMessage(msg, sender) {
       const id = projectId(msg.targetUrl);
       if (!id || projectId(getState().assistantTask.targetUrl) !== id || !/^https?:\/\//i.test(msg.url || ''))
         return { ok: false, error: '项目或资源地址不匹配，未记录跳过' };
-      await idbPut('projectSkips', { targetUrl: id, url: msg.url, skippedAt: Date.now() });
+      await idbPut('projectSkips', { targetUrl: id, url: msg.url, skippedAt: Date.now(),
+        status: msg.status === 'failed' ? 'failed' : 'skipped', comment: String(msg.note || '').trim() });
+      const rt = getState().publishRuntime;
+      if ((rt?.sourceUrl || rt?.resourceUrl) === msg.url) {
+        rt.stage = 'awaiting_steps';
+        rt.manual = { ...rt.manual, comment: null, translation: '', identity: null };
+        await save('publishRuntime');
+      }
       broadcast();
       return { ok: true, snapshot: await snapshot() };
     }
@@ -614,6 +694,13 @@ async function handleMessage(msg, sender) {
     case 'getBatchQueue':
       // 连续准备仅逐条填表，等待人工在网页提交并核对/跳过；这里仅读候选清单
       return await publish.batchCandidates();
+
+    case 'project:retry': {
+      const id = projectId(msg.targetUrl);
+      if (!id || id !== projectId(getState().assistantTask.targetUrl)) return { ok: false, error: '当前项目已改变' };
+      await idbDelete('projectSkips', [id, msg.url]);
+      return { ok: true, snapshot: await snapshot() };
+    }
 
     default:
       return { ok: false, error: `未知消息类型: ${msg.type}` };

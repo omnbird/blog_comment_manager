@@ -11,6 +11,57 @@ export function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+/** 自动检测证据按网址共用，保留最近一次检测结果。 */
+export function resourceCommentLinkMap(rows) {
+  const map = new Map();
+  for (const row of rows || []) {
+    if (row.commentLinks && (!map.has(row.url) || row.commentLinks.checkedAt >= map.get(row.url).checkedAt)) map.set(row.url, row.commentLinks);
+  }
+  return map;
+}
+
+/** 同一网址可能归档在多个来源下；人工标注全局共用，以最近一次标注为准。 */
+export function resourceAnnotationMap(rows) {
+  const map = new Map();
+  for (const row of rows || []) {
+    if (!row?.url) continue;
+    const previous = map.get(row.url);
+    const annotation = row.annotations;
+    if (annotation && (!previous?.updatedAt || annotation.updatedAt >= previous.updatedAt)) {
+      map.set(row.url, { ...annotation });
+    } else if (!previous) {
+      map.set(row.url, { verification: 'unverified', captcha: row.status === 'captcha' ? 'yes' : 'unknown',
+        moderation: 'unknown', note: '', updatedAt: 0 });
+    } else if (!previous.updatedAt && row.status === 'captcha') previous.captcha = 'yes';
+  }
+  for (const row of rows || []) {
+    const a = map.get(row?.url);
+    if (!a) continue;
+    a.login ||= 'unknown';
+    if (a.login === 'unknown' && row.loginRequired === true) a.login = 'yes';
+    if (a.captcha === 'unknown' && row.status === 'captcha') a.captcha = 'yes';
+  }
+  return map;
+}
+
+/** 导航尚未提交时仍可能读到旧正文，不能将它当成新资源已就绪。 */
+export function isPublishPageReady(page, { previousDocumentId = '', previousUrl = '' } = {}) {
+  if (!page?.ready || !/^https?:\/\//i.test(page.url || '') || page.pendingUrl || page.url !== page.tabUrl) return false;
+  if (previousDocumentId) return !!page.documentId && page.documentId !== previousDocumentId;
+  return !previousUrl || page.url !== previousUrl;
+}
+
+/** 停止等待已取消的步骤；迟到结果仍被接住，不再交给后续流程。 */
+export function abortable(promise, signal) {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new DOMException('操作已取消', 'AbortError'));
+    if (signal.aborted) { Promise.resolve(promise).catch(() => {}); abort(); return; }
+    signal.addEventListener('abort', abort, { once: true });
+    Promise.resolve(promise).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
 export function fmtTime(ts) {
   const d = new Date(ts);
   const p = (x) => String(x).padStart(2, '0');

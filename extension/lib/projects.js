@@ -17,6 +17,18 @@ export function projectEditTarget(savedId, targetUrl) {
   return next && next === savedId ? next : '';
 }
 
+export function projectResourceResults(published, skips, targetUrl) {
+  const id = projectId(targetUrl), results = new Map();
+  if (!id) return results;
+  for (const row of skips || []) {
+    if (projectId(row.targetUrl) === id) results.set(row.url, { status: row.status || 'skipped', note: row.comment || '' });
+  }
+  for (const row of published || []) {
+    if (projectId(row.targetUrl) === id) results.set(row.url, { status: row.status || 'manual', note: row.comment || '' });
+  }
+  return results;
+}
+
 export function projectProgress(projects, published, analysis, skips = []) {
   const disabled = new Set((analysis || []).filter((r) => r?.url && r.enabled === false).map((r) => r.url));
   const available = new Set((analysis || []).filter((r) => r?.url && ['ready', 'captcha'].includes(r.status)
@@ -26,7 +38,8 @@ export function projectProgress(projects, published, analysis, skips = []) {
       .map((r) => r.url));
     const skipped = new Set((skips || []).filter((r) => projectId(r?.targetUrl) === p.id && !done.has(r.url))
       .map((r) => r.url));
-    return { ...p, confirmed: done.size, skipped: skipped.size,
+    const failed = (skips || []).filter((r) => projectId(r?.targetUrl) === p.id && r.status === 'failed' && !done.has(r.url)).length;
+    return { ...p, confirmed: done.size, skipped: skipped.size, failed,
       remaining: [...available].filter((url) => !done.has(url) && !skipped.has(url)).length };
   });
 }

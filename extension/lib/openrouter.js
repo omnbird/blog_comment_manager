@@ -3,6 +3,7 @@
  */
 import { getState } from './storage.js';
 import { LIMITS } from './config.js';
+import { abortable } from './util.js';
 import { AI_PROVIDERS, activeAiProvider, aiModel, aiRequestBody } from './ai-provider.js';
 
 const API_BASE = 'https://openrouter.ai/api/v1';
@@ -20,23 +21,26 @@ export function getModel(role) {
 }
 
 /** 基础对话。返回 assistant 文本。 */
-export async function chat(role, messages, { maxTokens = 1000, temperature = 0.4, json = true } = {}) {
+export async function chat(role, messages, { maxTokens = 1000, temperature = 0.4, json = true, signal } = {}) {
   const { settings } = getState();
   const provider = activeAiProvider(settings);
   const config = AI_PROVIDERS[provider];
   const key = settings[config.keyField];
   if (!key) throw new Error(`未配置${provider === 'zhipu' ? '智谱' : 'OpenRouter'} API Key，请先到设置页填写`);
-  await throttle();
+  await abortable(throttle(), signal);
+  if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError');
   // GLM-5.3-Flash 默认为高强度思考；使用官方 reasoning_effort 控制，避免耗尽正文 token。
   const body = aiRequestBody(provider, getModel(role), messages, { maxTokens, temperature, json,
     effort: LIMITS.aiReasoningEffort });
   // 超时主动中止：请求挂死时 SW 会一直等，助手页步骤按钮就被永久卡住
   const timeoutMs = Number(settings.aiTimeoutMs) || 20000;
   const ctrl = new AbortController();
+  const cancel = () => ctrl.abort();
+  signal?.addEventListener('abort', cancel, { once: true });
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  let res;
+  let data;
   try {
-    res = await fetch(config.chatUrl, {
+    const res = await abortable(fetch(config.chatUrl, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${key}`,
@@ -44,20 +48,18 @@ export async function chat(role, messages, { maxTokens = 1000, temperature = 0.4
         ...(provider === 'openrouter' ? { 'HTTP-Referer': 'https://localhost/extension',
           'X-Title': 'Blog Comment Backlink Manager' } : {}),
       },
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    });
+      body: JSON.stringify(body), signal: ctrl.signal,
+    }), ctrl.signal);
+    if (!res.ok) throw new Error(`${provider === 'zhipu' ? '智谱' : 'OpenRouter'} 请求失败（HTTP ${res.status}）`);
+    data = await abortable(res.json(), ctrl.signal);
   } catch (e) {
+    if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError');
     if (ctrl.signal.aborted) throw new Error(`AI 请求超时（${Math.round(timeoutMs / 1000)} 秒），可在设置页调整`);
     throw e;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
   }
-  if (!res.ok) {
-    // 服务端错误可能回显敏感输入；只展示状态码和固定文案，不记录响应体。
-    throw new Error(`${provider === 'zhipu' ? '智谱' : 'OpenRouter'} 请求失败（HTTP ${res.status}）`);
-  }
-  const data = await res.json();
   const choice = data.choices?.[0];
   const content = choice?.message?.content;
   if (typeof content !== 'string' || !content) {
@@ -131,10 +133,11 @@ export async function classifyPage({ url, title, text }) {
 }
 
 /** 表单识别：从评论表单 HTML 中识别各字段选择器 */
-export async function detectForm({ formHtml, pageUrl }) {
+export async function detectForm({ formHtml, pageUrl, signal }) {
   const system = [
     '你是表单识别助手。从博客评论表单或可编辑资料页表单的 HTML 中找出字段选择器。资料页可能没有评论框，只认当前表单的字段；不要选择登录/注册表单。',
     '优先使用 id 选择器（如 #comment），其次 name 属性（如 textarea[name="comment"]）。',
+    '评论框可能是可见的 contenteditable 富文本编辑区（如 .fr-element），不要选择编辑器背后隐藏的 textarea，也不要选择隐藏的网址、昵称或邮箱字段。',
     'linkMethod 表示该站留外链的方式：website_field(有独立网址输入框) / comment_body(只能在正文放链接) / author_link(昵称带链接)。',
     '只输出 JSON：',
     '{"comment":"正文选择器","author":"昵称选择器","email":"邮箱选择器","url":"网址选择器(无则空串)",',
@@ -142,7 +145,7 @@ export async function detectForm({ formHtml, pageUrl }) {
     '找不到的字段给空字符串；资料页没有评论框时 comment 留空，url 必须指向当前可编辑表单的网址字段。',
   ].join('\n');
   const user = `页面: ${pageUrl}\n表单 HTML:\n${(formHtml || '').slice(0, LIMITS.formHtmlChunk)}`;
-  const out = await chatJSON('formDetect', system, user, { maxTokens: 1000, temperature: 0.1 });
+  const out = await chatJSON('formDetect', system, user, { maxTokens: 1000, temperature: 0.1, signal });
   return out;
 }
 
@@ -151,7 +154,7 @@ export async function detectForm({ formHtml, pageUrl }) {
  * 并识别文章正文语言（生成评论时评论语言跟随文章语言）。
  * lang ∈ zh/en（标题与摘要的输出语言）；返回 { title, summary, language }。
  */
-export async function summarizeArticle({ title, text, lang = 'zh' }) {
+export async function summarizeArticle({ title, text, lang = 'zh', signal }) {
   const langName = lang === 'en' ? '英文' : '中文';
   const system = [
     '你是文章摘要助手。阅读给定博客文章，输出三样东西：',
@@ -161,7 +164,7 @@ export async function summarizeArticle({ title, text, lang = 'zh' }) {
     '只输出 JSON：{"title":"...","summary":"...","language":"..."}',
   ].join('\n');
   const user = `文章标题: ${title || '(无)'}\n正文:\n${(text || '').slice(0, LIMITS.articleTextChunk)}`;
-  const out = await chatJSON('classify', system, user, { maxTokens: 1000, temperature: 0.3 });
+  const out = await chatJSON('classify', system, user, { maxTokens: 1000, temperature: 0.3, signal });
   const summary = String(out.summary || '').trim().slice(0, 1000);
   if (!summary) throw new Error('摘要为空');
   return {
@@ -172,7 +175,7 @@ export async function summarizeArticle({ title, text, lang = 'zh' }) {
 }
 
 /** 评论身份：根据文章内容生成不起眼的读者昵称与邮箱 */
-export async function generateIdentity({ title, text }) {
+export async function generateIdentity({ title, text, signal }) {
   const system = [
     '为一条博客评论生成一个真实感的读者身份。',
     'name：普通的英文昵称/人名（不要名人、不要关键词堆砌）。',
@@ -180,7 +183,7 @@ export async function generateIdentity({ title, text }) {
     '只输出 JSON：{"name":"...","email":"..."}',
   ].join('\n');
   const user = `文章标题: ${title || '(无)'}\n文章摘要:\n${(text || '').slice(0, 800)}`;
-  const out = await chatJSON('classify', system, user, { maxTokens: 600, temperature: 0.9 });
+  const out = await chatJSON('classify', system, user, { maxTokens: 600, temperature: 0.9, signal });
   const name = String(out.name || '').trim().slice(0, 40);
   const email = String(out.email || '').trim().slice(0, 60);
   if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('生成的身份不合法');
@@ -202,13 +205,8 @@ export function buildCommentWithLink(text, targetUrl, fallbackAnchor) {
   return `${src} ${link(fallbackAnchor)}`.trim();
 }
 
-/**
- * 评论生成：自然相关评论（语言跟随文章）+ 正文内嵌主关键词变体锚链接（website 字段留空，链接只走正文）。
- * 入参 title/text 是 AI 生成的标题与摘要，articleLang 是识别出的文章语言（提示词里显式指定评论语言）。
- * 链接是硬性要求（不带链接的评论对本工具无效）：模型未输出 {{LINK:}} 占位符时加强措辞重试一次，
- * 仍无占位符则抛错——全自动记失败并保留标签页，半自动助手页报错可重新生成。
- */
-export async function generateComment({ url, title, text }, { targetUrl, siteIntro = '', mainKeyword = '', articleLang = '' } = {}) {
+/** 评论生成：按调用方确认的评论外链证据选择正文链接或普通文本。 */
+export async function generateComment({ url, title, text }, { targetUrl, siteIntro = '', mainKeyword = '', articleLang = '', linkMethod = 'comment_body', signal } = {}) {
   const system = [
     '你是一位真实的博客读者，要给一篇博客文章写一条自然、相关、有观点的评论。',
     articleLang
@@ -217,7 +215,7 @@ export async function generateComment({ url, title, text }, { targetUrl, siteInt
     '写作依据是下方 AI 生成的文章标题与摘要：评论要围绕摘要里的具体论点或细节展开，不要泛泛而谈。',
     '要求：2-4 句，口语化、具体地回应文章观点；像真人，不要奉承开头（不要用 "Great post!" 这类空洞话）；',
     '不要出现 markdown；不要暴露你是 AI。',
-    targetUrl ? [
+    linkMethod === 'plain_text' ? '未在已加载的评论正文中发现可点击外链。只输出普通评论文本，不要链接、网址、HTML、Markdown 链接或链接占位符。' : linkMethod === 'website_field' ? '已确认表单有独立网址栏，目标地址将填入网址栏。评论正文不要包含链接、HTML 或链接占位符，只回应文章内容。' : targetUrl ? [
       '评论中要用 {{LINK:锚文本}} 占位符标出提到我网站的链接位置（必须且仅一次）。',
       '关键要求——链接必须与文章正文有真实交集：先从摘要里找一个和我的网站主题能自然衔接的场景、需求或步骤，',
       '围绕它写一句你自己的真实经历或看法，再把链接嵌进这一句里，让读者觉得提到这个网站顺理成章。',
@@ -239,9 +237,11 @@ export async function generateComment({ url, title, text }, { targetUrl, siteInt
   const call = (extra) => chat('commentGen', [
     { role: 'system', content: extra ? `${system}\n${extra}` : system },
     { role: 'user', content: user },
-  ], { maxTokens: 1500, temperature: 0.8, json: false });
+  ], { maxTokens: 1500, temperature: 0.8, json: false, signal });
 
   const first = (await call()).trim();
+  if (linkMethod === 'plain_text') return first.replace(/\{\{LINK:([^}]*)\}\}/g, '$1').replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/gi, '$1').replace(/(?:https?:\/\/|www\.)[^\s<>"']+/gi, '').replace(/<[^>]*>/g, '').trim();
+  if (linkMethod === 'website_field') return first.replace(/\{\{LINK:([^}]*)\}\}/g, '$1').replace(/<a\b[^>]*>([\s\S]*?)<\/a>/gi, '$1');
   if (!targetUrl) return first.replace(/\s*\{\{LINK:[^}]+\}\}/g, '');
   if (/\{\{LINK:[^}]*\}\}/.test(first)) return buildCommentWithLink(first, targetUrl, mainKeyword || 'this website');
   // 不带链接的评论对本工具是无效评论：加强措辞重试一次，仍无占位符则报错（上层记失败/助手页可重试）
@@ -254,7 +254,7 @@ export async function generateComment({ url, title, text }, { targetUrl, siteInt
  * 评论译文：把生成的评论翻译成用户阅读语言（lang ∈ zh/en，与摘要语言一致），
  * 仅供半自动助手页展示给用户看，不参与填表。评论里可能带 <a> 标签，译文输出纯文本。
  */
-export async function translateComment(comment, lang = 'zh') {
+export async function translateComment(comment, lang = 'zh', signal) {
   const langName = lang === 'en' ? '英文' : '中文';
   const system = [
     `你是翻译助手。把给定的博客评论翻译成${langName}，忠实原意、保持口语化语气。`,
@@ -264,7 +264,7 @@ export async function translateComment(comment, lang = 'zh') {
   const text = await chat('commentGen', [
     { role: 'system', content: system },
     { role: 'user', content: String(comment || '').slice(0, 2000) },
-  ], { maxTokens: 800, temperature: 0.3, json: false });
+  ], { maxTokens: 800, temperature: 0.3, json: false, signal });
   const out = text.trim().slice(0, 2000);
   if (!out) throw new Error('译文为空');
   return out;

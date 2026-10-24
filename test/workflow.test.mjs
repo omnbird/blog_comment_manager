@@ -26,7 +26,15 @@ test('发布主操作按前提与当前页面状态引导，绝不返回自动�
 });
 
 test('准备步骤可由后台快照恢复，仅补缺失项，最后始终只填表', () => {
-  assert.deepEqual(missingPublishSteps(), ['summarize', 'detectForm', 'genComment', 'fill']);
-  assert.deepEqual(missingPublishSteps({ sumTitle: '标题', summary: '摘要', formDetected: true }), ['genComment', 'fill']);
-  assert.deepEqual(missingPublishSteps({ sumTitle: '标题', summary: '摘要', formDetected: true, comment: '内容' }), ['fill']);
+  assert.deepEqual(missingPublishSteps(), ['checkForm', 'detectForm', 'summarize', 'genComment', 'fill']);
+  assert.deepEqual(missingPublishSteps({ sumTitle: '标题', summary: '摘要', formDetected: true }), ['checkForm', 'detectForm', 'genComment', 'fill']);
+  assert.deepEqual(missingPublishSteps({ sumTitle: '标题', summary: '摘要', formDetected: true, comment: '内容' }), ['checkForm', 'detectForm', 'fill']);
+});
+
+test('任何指定 AI 步骤之前都先检查并识别表单，纯规则检查可独立运行', () => {
+  assert.deepEqual(missingPublishSteps({}, 'checkForm'), ['checkForm']);
+  assert.deepEqual(missingPublishSteps({}, 'detectForm'), ['checkForm', 'detectForm']);
+  for (const step of ['summarize', 'genComment', 'fill']) {
+    assert.deepEqual(missingPublishSteps({}, step), ['checkForm', 'detectForm', step]);
+  }
 });

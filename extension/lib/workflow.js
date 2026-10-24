@@ -11,11 +11,13 @@ export function publishAction(snapshot, activeTabUrl) {
   return 'prepare';
 }
 
-/** 面板被关闭再打开时也能根据后台会话恢复进度；只补缺失步骤，避免重复消耗 AI 额度。 */
-export function missingPublishSteps(manual = {}) {
-  const steps = [];
+/** 每次先复查表单，再执行指定步骤或补齐尚未生成的内容。 */
+export function missingPublishSteps(manual = {}, onlyStep = null) {
+  if (onlyStep === 'checkForm') return ['checkForm'];
+  const steps = ['checkForm', 'detectForm'];
+  if (onlyStep === 'detectForm') return steps;
+  if (onlyStep) return [...steps, onlyStep];
   if (!manual.summary || !manual.sumTitle) steps.push('summarize');
-  if (!manual.formDetected) steps.push('detectForm');
   if (!manual.comment) steps.push('genComment');
   steps.push('fill');
   return steps;

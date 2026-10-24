@@ -230,7 +230,7 @@ test('getSnapshot：publish 携带助手页所需的扩展字段（refDomain/uiS
   assert.deepEqual(p.manual, {
     sumTitle: '标题', summary: '摘要', artLang: '中文',
     comment: '评论内容', translation: '译文',
-    formDetected: false, formKind: '', name: 'Nick', email: 'nick@x.com',
+    formDetected: false, formKind: '', commentPolicy: '', name: 'Nick', email: 'nick@x.com',
   });
   assert.equal(typeof res.snapshot.settings.aiTimeoutMs, 'number'); // 助手页步骤按钮看门狗用
   // publishRuntime 为 null 时 publish 为 null（现有行为）
@@ -312,4 +312,158 @@ test('deleteLibraryResource：同时删除 analysis 与 backlinks 记录，资�
 test('deleteLibraryResource：缺少 URL 拒绝', async () => {
   const res = await sendMsg({ type: 'deleteLibraryResource', targetDomain: 'example.com', url: '' });
   assert.equal(res.ok, false);
+});
+
+test('切换项目清除旧项目待确认内容；重复选择同项目保留会话', async () => {
+  await sendMsg({ type: 'selectProject', id: 'https://a.example' });
+  const st = getState();
+  st.publishRuntime = { resourceUrl: 'https://blog.example/switch', tabId: 5,
+    stage: 'awaiting_review', manual: { comment: '<a href="https://a.example">A</a>' } };
+  const same = await sendMsg({ type: 'selectProject', id: 'https://a.example' });
+  assert.equal(same.snapshot.publish.stage, 'awaiting_review');
+  const other = await sendMsg({ type: 'selectProject', id: 'https://b.example' });
+  assert.equal(other.snapshot.publish, null);
+  assert.equal(st.publishRuntime, null);
+});
+
+test('失败记录、备注和重试按项目隔离；失败不冒充发布成功', async () => {
+  await sendMsg({ type: 'selectProject', id: 'https://a.example' });
+  const url = 'https://retry.example/post';
+  await idbPutAll('analysis', [{ targetDomain: 'peer.example', url, status: 'ready' }]);
+  const result = await sendMsg({ type: 'project:skip', targetUrl: 'https://a.example', url,
+    status: 'failed', note: '站点拒绝链接' });
+  assert.equal(result.ok, true);
+  const row = result.snapshot.projectHistory.find((r) => r.url === url);
+  assert.equal(row.status, 'failed');
+  assert.equal(row.comment, '站点拒绝链接');
+  assert.equal((await sendMsg({ type: 'getBatchQueue' })).resources.some((r) => r.url === url), false);
+  const other = await sendMsg({ type: 'selectProject', id: 'https://b.example' });
+  assert.equal(other.snapshot.projectHistory.some((r) => r.url === url), false);
+  assert.equal((await sendMsg({ type: 'getBatchQueue' })).resources.some((r) => r.url === url), true);
+  await sendMsg({ type: 'selectProject', id: 'https://a.example' });
+  await sendMsg({ type: 'project:retry', targetUrl: 'https://a.example', url });
+  assert.equal((await sendMsg({ type: 'getBatchQueue' })).resources.some((r) => r.url === url), true);
+});
+
+test('资源失效跨项目同步，恢复可用也同步，发布历史保持原样', async () => {
+  const url = 'https://shared.example/post';
+  const keys = [['peer-one.example', url], ['peer-two.example', url]];
+  await idbPutAll('analysis', keys.map(([targetDomain, url]) => ({ targetDomain, url, status: 'ready' })));
+  await sendMsg({ type: 'setLibraryEnabled', keys, enabled: false });
+  for (const id of ['https://a.example', 'https://b.example']) {
+    await sendMsg({ type: 'selectProject', id });
+    assert.equal((await sendMsg({ type: 'getBatchQueue' })).resources.some((r) => r.url === url), false);
+  }
+  await sendMsg({ type: 'setLibraryEnabled', keys, enabled: true });
+  for (const id of ['https://a.example', 'https://b.example']) {
+    await sendMsg({ type: 'selectProject', id });
+    assert.equal((await sendMsg({ type: 'getBatchQueue' })).resources.some((r) => r.url === url), true);
+  }
+});
+
+test('资源标注按 URL 全局共用，不改变项目结果或启停状态', async () => {
+  const url = 'https://annotated.example/post';
+  await idbPutAll('analysis', [
+    { targetDomain: 'source-a.example', url, status: 'ready', enabled: true },
+    { targetDomain: 'source-b.example', url, status: 'ready', enabled: false },
+  ]);
+  await sendMsg({ type: 'selectProject', id: 'https://a.example' });
+  const before = (await idbGetAll('published')).length;
+  const saved = await sendMsg({ type: 'setResourceAnnotations', url, annotations: {
+    verification: 'verified', captcha: 'yes', moderation: 'yes', note: '通常两天审核',
+  } });
+  assert.equal(saved.ok, true);
+  const stored = (await idbGetAll('analysis')).filter((r) => r.url === url);
+  assert.deepEqual(stored.map((r) => r.enabled), [true, false]);
+  assert.deepEqual(stored[0].annotations, stored[1].annotations);
+  assert.equal((await idbGetAll('published')).length, before);
+  await sendMsg({ type: 'selectProject', id: 'https://b.example' });
+  const resources = (await sendMsg({ type: 'getLibraryResources' })).resources.filter((r) => r.url === url);
+  assert.equal(resources[0].annotations.verification, 'verified');
+  assert.equal(resources[0].annotations.captcha, 'yes');
+  assert.equal(resources[0].annotations.moderation, 'yes');
+  assert.equal(resources[0].annotations.note, '通常两天审核');
+  assert.equal(resources[0].projectStatus, 'unprocessed');
+});
+
+test('资源本身需审核与某项目待审核分别显示，项目切换不带走结果', async () => {
+  const url = 'https://separate-status.example/post';
+  await idbPutAll('analysis', [{ targetDomain: 'source.example', url, status: 'captcha' }]);
+  await idbPutAll('published', [{ url, targetUrl: 'https://a.example', status: 'pending', comment: '昨天已提交' }]);
+  await sendMsg({ type: 'selectProject', id: 'https://a.example' });
+  const first = (await sendMsg({ type: 'getLibraryResources' })).resources.find((r) => r.url === url);
+  assert.equal(first.annotations.verification, 'unverified');
+  assert.equal(first.annotations.captcha, 'yes');
+  assert.equal(first.annotations.moderation, 'unknown');
+  assert.equal(first.projectStatus, 'pending');
+  assert.equal(first.projectNote, '昨天已提交');
+  await sendMsg({ type: 'selectProject', id: 'https://b.example' });
+  const other = (await sendMsg({ type: 'getLibraryResources' })).resources.find((r) => r.url === url);
+  assert.equal(other.projectStatus, 'unprocessed');
+  assert.equal(other.annotations.moderation, 'unknown');
+});
+
+test('重复导入或从新来源导入同 URL 保留人工标注，新资源默认待验证', async () => {
+  const url = 'https://annotated.example/post';
+  const response = await sendMsg({ type: 'importResources', rows: [
+    { targetDomain: 'source-c.example', url, status: 'ready' },
+    { targetDomain: 'source-new.example', url: 'https://new-unverified.example/post', status: 'ready' },
+  ] });
+  assert.equal(response.ok, true);
+  const rows = (await sendMsg({ type: 'getLibraryResources' })).resources;
+  const same = rows.find((r) => r.url === url && r.targetDomain === 'source-c.example');
+  assert.equal(same.annotations.verification, 'verified');
+  assert.equal(same.annotations.moderation, 'yes');
+  assert.equal(same.annotations.note, '通常两天审核');
+  const added = rows.find((r) => r.url === 'https://new-unverified.example/post');
+  assert.equal(added.annotations.verification, 'unverified');
+  assert.equal(added.annotations.captcha, 'unknown');
+});
+
+test('资源标注拒绝不存在的 URL 和非法选项', async () => {
+  assert.equal((await sendMsg({ type: 'setResourceAnnotations', url: 'https://missing-resource.example',
+    annotations: { verification: 'verified', captcha: 'no', moderation: 'no' } })).ok, false);
+  assert.equal((await sendMsg({ type: 'setResourceAnnotations', url: 'https://annotated.example/post',
+    annotations: { verification: 'verified', captcha: 'maybe', moderation: 'yes' } })).ok, false);
+});
+
+test('正文外链证据在资源库、工作台快照及重复导入中保持一致', async () => {
+  const url = 'https://shared-evidence.example/post';
+  const evidence = { found: true, exampleUrl: 'https://external.example/guide', checkedAt: 100 };
+  await idbPutAll('analysis', [{ targetDomain: 'source-a', url, status: 'ready', commentLinks: evidence }]);
+  assert.equal((await sendMsg({ type: 'importResources', rows: [{ targetDomain: 'source-b', url }] })).ok, true);
+  const rows = (await sendMsg({ type: 'getLibraryResources' })).resources.filter((r) => r.url === url);
+  assert.equal(rows.length, 2);
+  for (const row of rows) assert.deepEqual(row.commentLinks, evidence);
+  const snapshot = (await sendMsg({ type: 'getSnapshot' })).snapshot;
+  assert.deepEqual(snapshot.resources.find((r) => r.url === url).commentLinks, evidence);
+});
+
+test('登录要求与完整共享备注跨来源、跨项目展示，重复导入保持人工标签', async () => {
+  const url = 'https://login-note.example/post';
+  await idbPutAll('analysis', [
+    { targetDomain: 'first', url, status: 'ready' }, { targetDomain: 'second', url, status: 'ready' },
+  ]);
+  const annotations = { verification: 'verified', login: 'yes', captcha: 'unknown', moderation: 'yes', note: '需登录\n使用团队帐号，提交后等待审核' };
+  assert.equal((await sendMsg({ type: 'setResourceAnnotations', url, annotations })).ok, true);
+  await sendMsg({ type: 'importResources', rows: [{ targetDomain: 'third', url }] });
+  for (const id of ['https://a.example', 'https://b.example']) {
+    await sendMsg({ type: 'selectProject', id });
+    const snap = (await sendMsg({ type: 'getSnapshot' })).snapshot;
+    assert.equal(snap.resources.find((r) => r.url === url).annotations.login, 'yes');
+    assert.equal(snap.resources.find((r) => r.url === url).annotations.note, annotations.note);
+  }
+  for (const row of (await sendMsg({ type: 'getLibraryResources' })).resources.filter((r) => r.url === url)) {
+    assert.equal(row.annotations.login, 'yes'); assert.equal(row.annotations.note, annotations.note);
+  }
+  assert.equal((await sendMsg({ type: 'setResourceAnnotations', url, annotations: { ...annotations, login: 'maybe' } })).ok, false);
+});
+
+test('全新导入资源初始待验证，即使 Excel 带验证码或链接策略', async () => {
+  const url = 'https://fresh-unverified.example/post';
+  await sendMsg({ type: 'importResources', rows: [{ url, targetDomain: 'import', status: 'captcha', linkStrategy: 'both', linkFormat: 'html' }] });
+  const row = (await sendMsg({ type: 'getLibraryResources' })).resources.find((r) => r.url === url);
+  assert.equal(row.annotations.verification, 'unverified');
+  assert.equal(row.annotations.captcha, 'yes');
+  assert.equal(row.enabled, true);
 });

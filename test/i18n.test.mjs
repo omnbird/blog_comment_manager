@@ -11,11 +11,11 @@ test('中英字典 key 完全对齐（防止漏翻译）', () => {
 
 test('t() 双语切换', () => {
   setLanguage('zh');
-  assert.equal(t('tab_collect'), '发现');
-  assert.equal(t('tab_home'), '首页');
+  assert.equal(t('tab_collect'), '添加资源');
+  assert.equal(t('tab_home'), '发布项目');
   setLanguage('en');
-  assert.equal(t('tab_collect'), 'Discover');
-  assert.equal(t('tab_home'), 'Home');
+  assert.equal(t('tab_collect'), 'Add resources');
+  assert.equal(t('tab_home'), 'Projects');
   assert.equal(getLanguage(), 'en');
   setLanguage('zh');
 });

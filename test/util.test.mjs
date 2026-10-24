@@ -174,3 +174,52 @@ test('classifySubmitResult：带原因文案', () => {
   assert.equal(r.status, 'pending');
   assert.equal(r.reason, 'Your comment is awaiting moderation');
 });
+
+test('发布就绪：上一页正文和待提交导航不能作为下一条资源', async () => {
+  const { isPublishPageReady } = await import('../extension/lib/util.js');
+  const old = { ready: true, url: 'https://old.example/recipe', tabUrl: 'https://old.example/recipe', documentId: 'old' };
+  assert.equal(isPublishPageReady(old, { previousDocumentId: 'old' }), false);
+  assert.equal(isPublishPageReady(old, { previousUrl: old.url }), false);
+  assert.equal(isPublishPageReady({ ...old, pendingUrl: 'https://new.example/profile' }), false);
+  assert.equal(isPublishPageReady({ ...old, tabUrl: 'https://new.example/profile' }), false);
+});
+
+test('发布就绪：允许新文档的正常重定向，不依赖整个页面 complete', async () => {
+  const { isPublishPageReady } = await import('../extension/lib/util.js');
+  const final = { ready: true, loading: true, url: 'https://canonical.example/post',
+    tabUrl: 'https://canonical.example/post', documentId: 'new' };
+  assert.equal(isPublishPageReady(final, { previousDocumentId: 'old' }), true);
+  assert.equal(isPublishPageReady({ ...final, documentId: '' }, { previousUrl: 'https://old.example/recipe' }), true);
+  assert.equal(isPublishPageReady({ ...final, documentId: '' }, { previousDocumentId: 'old' }), false);
+});
+
+test('评论外链证据按资源网址共享，使用最近一次检测结果', async () => {
+  const { resourceCommentLinkMap } = await import('../extension/lib/util.js');
+  const map = resourceCommentLinkMap([
+    { url: 'https://blog.example', commentLinks: { found: true, checkedAt: 1 } },
+    { url: 'https://blog.example', commentLinks: { found: false, checkedAt: 2 } },
+    { url: 'https://old.example' },
+  ]);
+  assert.equal(map.get('https://blog.example').found, false);
+  assert.equal(map.has('https://old.example'), false);
+});
+
+test('人工标签优先，尚未确认的要求补充网页检测信号，不把备注自动转成登录标签', async () => {
+  const { resourceAnnotationMap } = await import('../extension/lib/util.js');
+  const map = resourceAnnotationMap([
+    { url: 'https://auto.example', loginRequired: true, status: 'captcha', annotations: {
+      verification: 'unverified', login: 'unknown', captcha: 'unknown', moderation: 'unknown', note: '', updatedAt: 1,
+    } },
+    { url: 'https://manual.example', loginRequired: true, status: 'captcha', annotations: {
+      verification: 'verified', login: 'no', captcha: 'no', moderation: 'no', note: '人工确认', updatedAt: 2,
+    } },
+    { url: 'https://note.example', annotations: { note: '需登录，帐号待确认', verification: 'verified', updatedAt: 3 } },
+  ]);
+  assert.equal(map.get('https://auto.example').login, 'yes');
+  assert.equal(map.get('https://auto.example').captcha, 'yes');
+  assert.equal(map.get('https://auto.example').verification, 'unverified');
+  assert.equal(map.get('https://manual.example').login, 'no');
+  assert.equal(map.get('https://manual.example').captcha, 'no');
+  assert.equal(map.get('https://note.example').login, 'unknown');
+  assert.equal(map.get('https://note.example').note, '需登录，帐号待确认');
+});

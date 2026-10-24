@@ -8,10 +8,10 @@ globalThis.chrome = {
   storage: {
     local: {
       get: async (keys) => {
-        if (typeof keys === 'string') return { [keys]: mem.get(keys) };
+        if (typeof keys === 'string') return { [keys]: structuredClone(mem.get(keys)) };
         return {};
       },
-      set: async (obj) => { for (const [k, v] of Object.entries(obj)) mem.set(k, v); },
+      set: async (obj) => { for (const [k, v] of Object.entries(obj)) mem.set(k, structuredClone(v)); },
       remove: async (key) => { for (const k of [].concat(key)) mem.delete(key); },
     },
   },
@@ -90,4 +90,15 @@ test('save 兼容数组传参：多 key 数组不再被 coercion 成 "a,b" 垃�
   mem.set('bcm_store', { ...mem.get('bcm_store'), 'collectState,logs': { junk: true } });
   await save('logs');
   assert.equal(mem.get('bcm_store')['collectState,logs'], undefined);
+});
+
+test('并发保存设置与项目进度不会相互覆盖', async () => {
+  const st = getState();
+  await save();
+  st.settings.summaryLang = 'en';
+  st.collectState.targetDomain = 'concurrent.example';
+  await Promise.all([save('settings'), save('collectState')]);
+  const data = await chrome.storage.local.get('bcm_store');
+  assert.equal(data.bcm_store.settings.summaryLang, 'en');
+  assert.equal(data.bcm_store.collectState.targetDomain, 'concurrent.example');
 });

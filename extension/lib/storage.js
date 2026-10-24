@@ -100,7 +100,15 @@ async function migrateBacklinksToIdb(saved) {
   } catch { /* IDB 不可用时保留原样，下次启动再迁移 */ }
 }
 
-export async function save(...keys) {
+let saveQueue = Promise.resolve();
+
+export function save(...keys) {
+  const pending = saveQueue.then(() => persist(keys));
+  saveQueue = pending.catch(() => {});
+  return pending;
+}
+
+async function persist(keys) {
   const all = ['settings', 'collectState', 'assistantTask', 'publishRuntime', 'lastPublish', 'logs'];
   // 兼容 save(['a','b']) 数组传参：展平后再筛合法 key（多元素数组会被对象键 coercion 成 "a,b" 垃圾键）
   const flat = keys.flat().filter((k) => all.includes(k));
@@ -120,6 +128,7 @@ export async function save(...keys) {
 }
 
 export async function clearAll() {
+  await saveQueue;
   await chrome.storage.local.remove(STORAGE_KEY);
   state.settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
   state.collectState = EMPTY_COLLECT();
@@ -128,7 +137,7 @@ export async function clearAll() {
   state.lastPublish = null;
   state.logs = [];
   // 等待清空所有表后才回包，否则快照仍能读到旧记录、后台残留任务也可能再次写回
-  await Promise.all(['backlinks', 'analysis', 'published', 'templates', 'seeds', 'projects'].map((s) => idbClear(s)));
+  await Promise.all(['backlinks', 'analysis', 'published', 'templates', 'seeds', 'projects', 'projectSkips'].map((s) => idbClear(s)));
 }
 
 // ---------- 日志 ----------
