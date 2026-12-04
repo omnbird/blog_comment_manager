@@ -223,3 +223,36 @@ test('人工标签优先，尚未确认的要求补充网页检测信号，不�
   assert.equal(map.get('https://note.example').login, 'unknown');
   assert.equal(map.get('https://note.example').note, '需登录，帐号待确认');
 });
+
+test('JSON 导入 Ahrefs 截获列表，使用来源页 URL、目标域名和 DR', async () => {
+  const { mapResourceJson } = await import('../extension/lib/util.js');
+  const parsed = mapResourceJson(['TopBacklinks', { backlinks: [
+    { urlFrom: 'https://source.example/post#comment', urlTo: 'https://peer.example/', domainRating: 45 },
+    { urlFrom: 'https://zero.example/post', urlTo: 'https://peer.example/', domainRating: 0 },
+    { urlFrom: 'javascript:alert(1)', domainRating: 90 },
+    { urlFrom: 'https://source.example/post', urlTo: 'https://peer.example/', domainRating: 60 },
+  ] }]);
+  assert.equal(parsed.resources.length, 2);
+  assert.equal(parsed.resources[0].url, 'https://source.example/post');
+  assert.equal(parsed.resources[0].targetDomain, 'peer.example');
+  assert.equal(parsed.resources[0].domainRating, 45);
+  assert.equal(parsed.resources[1].domainRating, 0);
+  assert.equal(parsed.skipped, 1);
+  assert.equal(parsed.duplicates, 1);
+});
+
+test('JSON 普通清单与 CSV 支持 DR，空值和非法 DR 不作零分', async () => {
+  const { mapResourceJson, parseDomainRating } = await import('../extension/lib/util.js');
+  const parsed = mapResourceJson([{ URL: 'https://a.example', DR: '2.2' }, { URL: 'https://b.example' }]);
+  assert.equal(parsed.resources[0].domainRating, 2.2);
+  assert.equal(parsed.resources[1].domainRating, undefined);
+  assert.equal(mapResourceRows([['URL', 'DR'], ['https://a.example', '0']]).resources[0].domainRating, 0);
+  for (const value of [null, undefined, '', ' ', false, [], {}, 'unknown', -1, 101, Infinity]) assert.equal(parseDomainRating(value), null);
+});
+
+test('JSON 概览与非清单对象提示错误，空列表允许由界面提示', async () => {
+  const { mapResourceJson } = await import('../extension/lib/util.js');
+  assert.throws(() => mapResourceJson(['Ok', { data: { domainRating: 2.2, backlinks: 245 } }]), /importJsonOverview/);
+  assert.throws(() => mapResourceJson({ foo: 'bar' }), /importJsonFormat/);
+  assert.equal(mapResourceJson({ backlinks: [] }).resources.length, 0);
+});

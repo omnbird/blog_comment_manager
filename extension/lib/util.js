@@ -20,6 +20,24 @@ export function resourceCommentLinkMap(rows) {
   return map;
 }
 
+export function parseDomainRating(value) {
+  if (!['number', 'string'].includes(typeof value) || String(value).trim() === '') return null;
+  const rating = Number(value);
+  return Number.isFinite(rating) && rating >= 0 && rating <= 100 ? rating : null;
+}
+
+/** 同一资源跨来源共享最近导入的 DR，未知值不覆盖已有值。 */
+export function resourceDomainRatingMap(rows) {
+  const map = new Map();
+  for (const row of rows || []) {
+    const domainRating = parseDomainRating(row.domainRating);
+    if (domainRating == null) continue;
+    const domainRatingAt = row.domainRatingAt || 0;
+    if (!map.has(row.url) || domainRatingAt >= map.get(row.url).domainRatingAt) map.set(row.url, { domainRating, domainRatingAt });
+  }
+  return map;
+}
+
 /** 同一网址可能归档在多个来源下；人工标注全局共用，以最近一次标注为准。 */
 export function resourceAnnotationMap(rows) {
   const map = new Map();
@@ -207,9 +225,10 @@ export function samePageUrl(a, b) {
 
 /** 表头别名：不同工具导出的列名不统一，按小写去空格匹配（未知列忽略，缺失字段用默认值） */
 const IMPORT_ALIASES = {
-  url: ['url', '链接', '资源url', 'resourceurl', 'resource url'],
+  url: ['url', 'urlfrom', '链接', '资源url', 'resourceurl', 'resource url'],
   type: ['type', '类型'],
-  targetDomain: ['discoveredfrom', 'discovered from', 'targetdomain', 'target domain', '来源', '来源域名', '同行域名'],
+  targetDomain: ['discoveredfrom', 'discovered from', 'targetdomain', 'target domain', 'urlto', '来源', '来源域名', '同行域名'],
+  domainRating: ['domainrating', 'domain rating', 'dr'],
   status: ['status', '状态'],
   hasCaptcha: ['hascaptcha', 'has captcha', 'captcha', '验证码'],
   linkStrategy: ['linkstrategy', 'link strategy', '留链方式'],
@@ -310,6 +329,8 @@ export function mapResourceRows(matrix) {
     const type = typeCell === 'profile' || typeCell.includes('个人') || typeCell.includes('profile')
       ? 'profile' : 'blog_comment';
     const row = { url, targetDomain, status, type, reason: '导入资源清单' };
+    const domainRating = parseDomainRating(cell(r, 'domainRating'));
+    if (domainRating != null) row.domainRating = domainRating;
     for (const k of ['linkStrategy', 'linkFormat', 'hasUrlField']) {
       const v = cell(r, k);
       if (v) row[k] = v;
@@ -317,6 +338,16 @@ export function mapResourceRows(matrix) {
     out.push(row);
   }
   return { resources: out, total: Math.max(0, rows.length - headerIdx - 1), skipped, duplicates };
+}
+
+/** Ahrefs 截获列表或普通对象数组复用清单字段映射，概览数据不能作为资源。 */
+export function mapResourceJson(data) {
+  if (Array.isArray(data) && data[0] === 'Ok' && data[1]?.data && !Array.isArray(data[1]?.backlinks)) throw new Error('importJsonOverview');
+  const rows = Array.isArray(data) && data[0] === 'TopBacklinks' ? data[1]?.backlinks
+    : Array.isArray(data) ? data : data?.backlinks;
+  if (!Array.isArray(rows)) throw new Error('importJsonFormat');
+  const headers = [...new Set(rows.flatMap((r) => r && typeof r === 'object' && !Array.isArray(r) ? Object.keys(r) : []))];
+  return mapResourceRows([headers, ...rows.map((r) => headers.map((key) => r?.[key] ?? ''))]);
 }
 
 // ---------------- Submit 结果判定（避免把审核/失败都当成功） ----------------

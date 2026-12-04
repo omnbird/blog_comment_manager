@@ -263,7 +263,7 @@
 
       const commentEl = pick(form.comment);
       if (form.comment && !editable(commentEl)) return { ok: false, error: '评论框已隐藏或不可填写，请先展开表单再重试' };
-      const websiteEl = form.linkMethod === 'comment_body' ? null : pick(form.url || '#url');
+      const websiteEl = pick(form.url || '#url');
       const profileForm = websiteEl && websiteEl.closest && websiteEl.closest('form');
       const profileOnly = valid.profileOnly;
       // 网址字段必须属于当前表单，不能在资料页误填登录/搜索等其它表单

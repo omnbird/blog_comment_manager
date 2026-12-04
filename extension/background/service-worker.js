@@ -4,7 +4,7 @@
 import {
   load, getState, save, clearAll, addLog, domainOf,
 } from '../lib/storage.js';
-import { backlinksCsv, sleep, isPublishPageReady, resourceAnnotationMap, resourceCommentLinkMap } from '../lib/util.js';
+import { backlinksCsv, sleep, isPublishPageReady, resourceAnnotationMap, resourceCommentLinkMap, resourceDomainRatingMap, parseDomainRating } from '../lib/util.js';
 import { idbGet, idbGetDomain, idbGetAll, idbPut, idbPutAll, idbDelete } from '../lib/idb.js';
 import { projectId, projectEditTarget, projectProgress, projectResourceResults } from '../lib/projects.js';
 import { CollectController } from './collect.js';
@@ -66,6 +66,7 @@ async function snapshot() {
   const publishedUrls = publishedUrlSet(published, st);
   const annotations = resourceAnnotationMap(analysis);
   const commentLinks = resourceCommentLinkMap(analysis);
+  const ratings = resourceDomainRatingMap(analysis);
   const projectResults = projectResourceResults(published, skips, taskTargetUrl(st));
   const hits = analysis
     .filter((r) => r && r.url && VALID_STATUSES.includes(r.status))
@@ -81,6 +82,7 @@ async function snapshot() {
         status: r.status,
         annotations: annotations.get(r.url),
         commentLinks: commentLinks.get(r.url) || null,
+        domainRating: ratings.get(r.url)?.domainRating ?? null,
         projectStatus: projectResults.get(r.url)?.status || 'unprocessed',
         projectNote: projectResults.get(r.url)?.note || '',
         enabled: r.enabled !== false, // 旧数据无该字段，默认启用
@@ -351,6 +353,7 @@ async function handleMessage(msg, sender) {
       const publishedUrls = publishedUrlSet(published);
       const annotations = resourceAnnotationMap(rows);
       const commentLinks = resourceCommentLinkMap(rows);
+      const ratings = resourceDomainRatingMap(rows);
       const results = projectResourceResults(published, skips, taskTargetUrl());
       const resources = rows
         .filter((r) => r && r.url && VALID_STATUSES.includes(r.status))
@@ -363,6 +366,7 @@ async function handleMessage(msg, sender) {
           status: r.status,
           annotations: annotations.get(r.url),
           commentLinks: commentLinks.get(r.url) || null,
+          domainRating: ratings.get(r.url)?.domainRating ?? null,
           projectStatus: results.get(r.url)?.status || 'unprocessed',
           projectNote: results.get(r.url)?.note || '',
           enabled: r.enabled !== false, // 旧数据无该字段，默认启用
@@ -391,12 +395,26 @@ async function handleMessage(msg, sender) {
 
     // 资源清单导入（面板解析 CSV/XLSX 后把行数据交给后台）：按 [targetDomain, url] upsert 进 analysis 表；
     // 已存在的记录保留原有 enabled 启停标记，不覆盖发布历史
+    case 'addResourceUrl': {
+      let parsed;
+      try { parsed = new URL(String(msg.url || '').trim()); } catch {
+        return { ok: false, code: 'resourceUrlInvalid', error: '请输入完整的 http/https 网址' };
+      }
+      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+        return { ok: false, code: 'resourceUrlInvalid', error: '请输入完整的 http/https 网址' };
+      }
+      const url = parsed.origin + parsed.pathname + parsed.search;
+      const existing = await idbGetAll('analysis');
+      if (existing.some((r) => r.url === url)) return { ok: false, code: 'resourceUrlExists', error: '该链接已在资源库中，可搜索后查看或恢复启用' };
+      return handleMessage({ type: 'importResources', rows: [{ url, targetDomain: '', reason: '手动添加资源链接' }] }, sender);
+    }
     case 'importResources': {
       const rows = Array.isArray(msg.rows) ? msg.rows : [];
       if (!rows.length) return { ok: false, error: '清单里没有可导入的资源' };
       const existing = await idbGetAll('analysis').catch(() => []);
       const sharedAnnotations = resourceAnnotationMap(existing);
       const sharedCommentLinks = resourceCommentLinkMap(existing);
+      const sharedRatings = resourceDomainRatingMap(existing);
       const oldByKey = new Map(existing.map((r) => [`${r.targetDomain}\u0000${r.url}`, r]));
       const now = Date.now();
       const toWrite = rows.map((r) => {
@@ -413,6 +431,8 @@ async function handleMessage(msg, sender) {
           ...(sharedAnnotations.has(r.url) ? { annotations: sharedAnnotations.get(r.url) } : {}),
           ...(sharedCommentLinks.has(r.url) ? { commentLinks: sharedCommentLinks.get(r.url) } : {}),
         };
+        const domainRating = parseDomainRating(r.domainRating);
+        Object.assign(row, domainRating == null ? sharedRatings.get(r.url) : { domainRating, domainRatingAt: Math.max(now, (sharedRatings.get(r.url)?.domainRatingAt || 0) + 1) });
         for (const k of ['linkStrategy', 'linkFormat', 'hasUrlField']) {
           if (r[k]) row[k] = r[k];
         }

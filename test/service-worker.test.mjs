@@ -467,3 +467,39 @@ test('全新导入资源初始待验证，即使 Excel 带验证码或链接策�
   assert.equal(row.annotations.captcha, 'yes');
   assert.equal(row.enabled, true);
 });
+
+test('DR 跨来源共享、重复导入保留，新的有效值覆盖旧值，快照一致', async () => {
+  const url = 'https://dr-resource.example/post';
+  await sendMsg({ type: 'importResources', rows: [{ url, targetDomain: 'peer-a', domainRating: 45 }] });
+  await sendMsg({ type: 'setResourceAnnotations', url, annotations: { verification: 'verified', login: 'yes', captcha: 'unknown', moderation: 'unknown', note: '需要账号' } });
+  await sendMsg({ type: 'importResources', rows: [{ url, targetDomain: 'peer-b' }] });
+  await sendMsg({ type: 'importResources', rows: [{ url, targetDomain: 'peer-a', domainRating: 0 }] });
+  await sendMsg({ type: 'importResources', rows: [{ url, targetDomain: 'peer-b', domainRating: null }] });
+  const rows = (await sendMsg({ type: 'getLibraryResources' })).resources.filter((r) => r.url === url);
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.equal(row.domainRating, 0);
+    assert.equal(row.annotations.verification, 'verified');
+    assert.equal(row.annotations.note, '需要账号');
+  }
+  const snap = (await sendMsg({ type: 'getSnapshot' })).snapshot;
+  assert.equal(snap.resources.find((r) => r.url === url).domainRating, 0);
+});
+
+test('手动新增 URL 默认待验证并加入项目队列，保留原失效链接且拒绝重复', async () => {
+  const oldUrl='https://manual-add.example/old',url='https://manual-add.example/new?a=1';
+  await idbPutAll('analysis',[{targetDomain:'peer',url:oldUrl,status:'ready',enabled:false}]);
+  const added=await sendMsg({type:'addResourceUrl',url:'  '+url+'#comment  '});
+  assert.equal(added.ok,true);
+  const resource=added.snapshot.resources.find(r=>r.url===url);
+  assert.equal(resource.annotations.verification,'unverified');
+  assert.equal(resource.enabled,true);
+  assert.equal(added.snapshot.resources.find(r=>r.url===oldUrl).enabled,false);
+  const queue=await sendMsg({type:'getBatchQueue'});
+  assert.ok(queue.resources.some(r=>r.url===url));
+  assert.equal((await sendMsg({type:'addResourceUrl',url:url+'#other'})).code,'resourceUrlExists');
+  assert.equal((await sendMsg({type:'addResourceUrl',url:oldUrl})).code,'resourceUrlExists');
+  for(const invalid of ['','example.com','javascript:alert(1)','https://user:pass@example.com']) {
+    assert.equal((await sendMsg({type:'addResourceUrl',url:invalid})).code,'resourceUrlInvalid');
+  }
+});

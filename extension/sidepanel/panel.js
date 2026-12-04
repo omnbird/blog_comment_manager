@@ -3,7 +3,7 @@
  * 取消信号贯穿打开、页面就绪检查、AI 与填表；底部跳过入口始终独立于这些步骤。
  */
 import { setLanguage, t, applyI18n } from '../lib/i18n.js';
-import { parseDelimited, mapResourceRows, toCSV, fmtTime, abortable } from '../lib/util.js';
+import { parseDelimited, mapResourceRows, mapResourceJson, toCSV, fmtTime, abortable } from '../lib/util.js';
 import { missingPublishSteps } from '../lib/workflow.js';
 import { LIMITS } from '../lib/config.js';
 import { projectId } from '../lib/projects.js';
@@ -139,6 +139,8 @@ function renderWorkspace() {
   $('#resource-host').textContent = host(s.item.url);
   $('#resource-url').textContent = s.item.url;
   const resource = snapshot.resources?.find((r) => r.url === s.item.url);
+  $('#resource-dr').textContent = resource?.domainRating != null ? `DR ${resource.domainRating}` : '';
+  $('#resource-dr').hidden = resource?.domainRating == null;
   $('#current-resource-traits').innerHTML = resource ? annotationBadges(resource.annotations, !resource.enabled, resource.commentLinks) : '';
   const note = resource?.annotations?.note || '';
   $('#current-resource-note').textContent = note ? `${t('resourceNote')}：${note}` : '';
@@ -232,7 +234,7 @@ function renderLibrary() {
   $('#resource-list').innerHTML = rows.slice(0,libraryLimit).map((r) => {
     const invalid = disabled.has(r.url);
     const projectLabel = t(({ ok: 'resultOk', pending: 'resultPending', manual: 'resultManual', failed: 'resultFailed', skipped: 'resultSkipped' })[r.projectStatus] || 'projectUnprocessed');
-    return `<article class="library-row"><div class="resource-row-head"><strong>${esc(host(r.url))}</strong><span class="resource-badges">${annotationBadges(r.annotations, invalid, r.commentLinks)}</span></div><p>${esc(r.url)}</p>${r.annotations?.note ? `<p class="resource-note">${t('resourceNote')}：${esc(r.annotations.note)}</p>` : ''}${task().targetUrl ? `<p class="project-resource-status">${t('currentProjectState')}：<span class="badge ${esc(r.projectStatus)}">${projectLabel}</span>${r.projectNote ? ` · ${esc(r.projectNote)}` : ''}</p>` : ''}<div class="row-actions"><button class="text-button" data-use="${esc(r.url)}" ${invalid || transitionBusy ? 'disabled' : ''}>${t('useResource')}</button><button class="text-button" data-preview="${esc(r.url)}">${t('openPage')}</button><button class="text-button" data-annotate="${esc(r.url)}">${t('resourceAnnotations')}</button><button class="text-button" data-toggle-resource="${esc(r.url)}">${t(invalid?'resEnableUrl':'resDisableUrl')}</button></div></article>`;
+    return `<article class="library-row"><div class="resource-row-head"><strong>${esc(host(r.url))}${r.domainRating != null ? ` <span class="resource-dr">DR ${r.domainRating}</span>` : ''}</strong><span class="resource-badges">${annotationBadges(r.annotations, invalid, r.commentLinks)}</span></div><p>${esc(r.url)}</p>${r.annotations?.note ? `<p class="resource-note">${t('resourceNote')}：${esc(r.annotations.note)}</p>` : ''}${task().targetUrl ? `<p class="project-resource-status">${t('currentProjectState')}：<span class="badge ${esc(r.projectStatus)}">${projectLabel}</span>${r.projectNote ? ` · ${esc(r.projectNote)}` : ''}</p>` : ''}<div class="row-actions"><button class="text-button" data-use="${esc(r.url)}" ${invalid || transitionBusy ? 'disabled' : ''}>${t('useResource')}</button><button class="text-button" data-preview="${esc(r.url)}">${t('openPage')}</button><button class="text-button" data-annotate="${esc(r.url)}">${t('resourceAnnotations')}</button><button class="text-button" data-toggle-resource="${esc(r.url)}">${t(invalid?'resEnableUrl':'resDisableUrl')}</button></div></article>`;
   }).join('') || `<div class="empty-state"><p>${t('noResources')}</p></div>`;
   $('#more-resources').hidden = rows.length <= libraryLimit;
 }
@@ -456,8 +458,16 @@ function download(content,filename,type='text/csv;charset=utf-8') {
 async function importResources() {
   const file=$('#import-file').files[0];$('#import-file').value='';if(!file)return;
   try {
-    const rows=/\.xlsx$/i.test(file.name)?await(await import('../lib/xlsx.js')).readXlsxRows(await file.arrayBuffer()):parseDelimited(await file.text());
-    const parsed=mapResourceRows(rows);if(!parsed.resources.length)throw new Error(t('importEmpty'));
+    let parsed;
+    if (/\.json$/i.test(file.name)) {
+      let data;
+      try { data=JSON.parse((await file.text()).replace(/^\uFEFF/, '')); } catch { throw new Error(t('importJsonInvalid')); }
+      try { parsed=mapResourceJson(data); } catch(e) { throw new Error(t(e.message)); }
+    } else {
+      const rows=/\.xlsx$/i.test(file.name)?await(await import('../lib/xlsx.js')).readXlsxRows(await file.arrayBuffer()):parseDelimited(await file.text());
+      parsed=mapResourceRows(rows);
+    }
+    if(!parsed.resources.length)throw new Error(t('importEmpty'));
     const response=await rpc({type:'importResources',rows:parsed.resources});
     toast(t('importDone',{n:response.imported,skipped:parsed.skipped+parsed.duplicates}));libraryLimit=60;navigate('library');
   }catch(e){toast(e.message,true);}
@@ -496,6 +506,19 @@ function bind() {
   document.addEventListener('click',(e)=>{if(!e.target.closest('.menu-wrap')){$('#retry-menu').hidden=true;$('#retry-menu-button').setAttribute('aria-expanded','false');}});
   document.addEventListener('keydown',(e)=>{if(e.key==='Escape'){$('#retry-menu').hidden=true;$('#retry-menu-button').setAttribute('aria-expanded','false');}});
   for(const name of ['comment','article'])$('#tab-'+name).onclick=()=>{for(const tab of ['comment','article']){$('#tab-'+tab).setAttribute('aria-selected',String(tab===name));$('#content-'+tab).hidden=tab!==name;}};
+  $('#add-resource-url').onclick=()=>{$('#add-resource-url-form').reset();$('#add-resource-url-dialog').showModal();$('#new-resource-url').focus();};
+  $('#add-resource-url-form').onsubmit=async(e)=>{
+    e.preventDefault();
+    const button=$('#save-resource-url');if(button.disabled)return;
+    button.disabled=true;
+    try {
+      await rpc({type:'addResourceUrl',url:$('#new-resource-url').value.trim()});
+      $('#add-resource-url-dialog').close();
+      $('#resource-search').value='';$('#resource-filter').value='unverified';$('#resource-requirement').value='all';
+      libraryLimit=60;await loadLibrary();if(selectedProject())await loadQueue();toast(t('saved'));
+    }catch(error){toast(error.code?t(error.code):error.message,true);}
+    finally{button.disabled=false;}
+  };
   $('#resource-annotations-form').onsubmit=saveResourceAnnotations;
   $('#annotate-current').onclick=()=>session && openResourceAnnotations(session.item.url);
   $('#open-resource').onclick=async()=>{if(!session)return;try{const tab=await chrome.tabs.get(session.tabId);await chrome.tabs.update(tab.id,{active:true});}catch{toast(t('resourceTabClosed'),true);}};

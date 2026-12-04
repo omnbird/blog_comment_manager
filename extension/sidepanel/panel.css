@@ -1208,3 +1208,6 @@ footer .text-button,footer select {
   line-height: 1.6;
   margin-top: 8px;
 }
+
+.resource-dr { display: inline-block; font-size: 12px; font-weight: 500; color: var(--muted); white-space: nowrap; vertical-align: middle; }
+.resource-dr[hidden] { display: none; }

@@ -304,3 +304,22 @@ test('普通文本模式去掉模型意外生成的 HTML、占位符、Markdown 
   assert.match(out, /these tools/);
   assert.match(out, /the example/);
 });
+
+test('带链接评论允许品牌锚文本，实际地址仍是当前项目网址', async () => {
+  const { generateComment } = await import('../extension/lib/openrouter.js');
+  let system;
+  globalThis.fetch = async (_url, init) => {
+    system = JSON.parse(init.body).messages[0].content;
+    return { ok: true, json: async () => ({ choices: [{ message: {
+      content: 'A short break with {{LINK:Example Game}} can fit between tasks.',
+    } }] }) };
+  };
+  const url = 'https://game.example/play';
+  const out = await generateComment({ url: 'https://blog.example/breaks', text: 'Taking short breaks between tasks.' },
+    { targetUrl: url, mainKeyword: 'Example Game online game', siteIntro: 'A browser game', linkMethod: 'comment_body' });
+  assert.ok(out.includes(`<a href="${url}\n">Example Game</a>`));
+  assert.match(system, /可以使用网站名、品牌名、域名、主关键词或自然的描述性文字/);
+  assert.match(system, /不要求出现在锚文本中/);
+  assert.match(system, /必须且仅一次/);
+  assert.doesNotMatch(system, /a quick browser game|a short puzzle break|不使用网站名|链接必须与文章正文有真实交集/);
+});
