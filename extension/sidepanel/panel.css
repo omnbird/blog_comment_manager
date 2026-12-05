@@ -1211,3 +1211,15 @@ footer .text-button,footer select {
 
 .resource-dr { display: inline-block; font-size: 12px; font-weight: 500; color: var(--muted); white-space: nowrap; vertical-align: middle; }
 .resource-dr[hidden] { display: none; }
+
+.publish-controls { padding: 14px 0; border-bottom: 1px solid var(--line, #ddd); }
+.publish-controls .action-row { flex-wrap: wrap; margin-bottom: 8px; }
+#publish-limit { width: 64px; }
+#publish-mode { flex: 1; min-width: 180px; }
+.daily-warning { background: #fff3ce; color: #755300; padding: 10px; border-radius: 6px; font-size: 12px; line-height: 1.5; }
+.check-stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin: 12px 0; }
+.check-stats span { background: #f0f3f1; padding: 8px; border-radius: 6px; font-size: 12px; }
+.check-row { border-bottom: 1px solid var(--line, #ddd); padding: 14px 0; font-size: 12px; overflow-wrap: anywhere; }
+.check-row a { color: var(--accent); }
+.check-row input { margin: 8px 0; }
+.check-row .action-row { flex-wrap: wrap; }

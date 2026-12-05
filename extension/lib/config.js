@@ -32,9 +32,22 @@ export const DEFAULT_SETTINGS = {
   pageDelayMaxMs: 9000,    // 收集翻页最大间隔（实际取区间内随机值）
   minAscore: 25,           // 收集筛选：页面 AS 低于该值的行不入库（收集 Tab 可配置）
   logEnabled: true,        // 日志开关：关闭时 addLog 直接丢弃日志
+  publishMode: 'manual',   // manual=人工提交后自动接续；auto=扩展点击已验证表单的提交入口
+  publishLimit: 10,        // 显式开始的一轮最多确认提交数（待审核也计入）
 };
 
 export const LIMITS = {
+  submissionTimeoutMs: 45000,
+  submissionPollMs: 1000,
+  submissionQuietMs: 3000,
+  backlinkSettleMs: 10000,
+  backlinkFrameHandshakeMs: 50,
+  backlinkRetryMs: 12 * 60 * 60 * 1000,
+  backlinkRetryLimit: 3,
+  backlinkWeekMs: 7 * 24 * 60 * 60 * 1000,
+  backlinkErrorRetryMs: 60 * 60 * 1000,
+  backlinkLogWarning: 2000,
+  backlinkRetentionMs: 90 * 24 * 60 * 60 * 1000,
   publishNavigationProbeMs: 350,
   publishReadyTimeoutMs: 12000,
   publishReadyPollMs: 350,
@@ -141,4 +154,11 @@ export const SUBMIT_HINTS = {
     'profile update failed', 'failed to update your profile',
     'could not save', 'update failed', '评论提交失败', '提交失败', '请填写', '必须填写',
     'you must be logged in', '资料更新失败', '保存失败'],
+};
+
+/** 回查仅读取已加载 DOM；这些选择器不参与填写或提交。 */
+export const BACKLINK_SELECTORS = {
+  exclude: 'form, [contenteditable], [role="textbox"], template',
+  messages: '[role="alert"], .notice, .message, .error, .warning, [class*="error"], [class*="notice"], [class*="message"], [id*="error"], [id*="message"], .comment-awaiting-moderation',
+  commentFrames: '#comments iframe, #disqus_thread iframe, iframe[src*="disqus"], iframe[src*="intensedebate"], iframe[src*="comment"], iframe[src*="facebook.com/plugins/comments"]',
 };

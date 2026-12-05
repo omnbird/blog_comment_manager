@@ -67,7 +67,8 @@ export function installIdbStub() {
       return mkStore(name);
     },
     deleteObjectStore: (name) => { stores.delete(name); },
-    transaction: (name) => ({ objectStore: () => mkStore(name) }),
+    transaction: (name) => { const os = mkStore(name); return { ...os.transaction, objectStore: () => os,
+      set oncomplete(fn) { queueMicrotask(() => fn && fn()); }, onerror: null }; },
   };
   globalThis.indexedDB = {
     open() {

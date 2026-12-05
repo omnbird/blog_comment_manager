@@ -5,7 +5,11 @@ import {
   load, getState, save, clearAll, addLog, domainOf,
 } from '../lib/storage.js';
 import { backlinksCsv, sleep, isPublishPageReady, resourceAnnotationMap, resourceCommentLinkMap, resourceDomainRatingMap, parseDomainRating } from '../lib/util.js';
-import { idbGet, idbGetDomain, idbGetAll, idbPut, idbPutAll, idbDelete } from '../lib/idb.js';
+import { idbGet, idbGetDomain, idbGetAll, idbPut, idbPutAll, idbDelete, idbUpdate } from '../lib/idb.js';
+import { backlinkRow, backlinkStats, backlinkCsv, pageUrl, newBacklinkCheck, countSubmission } from '../lib/backlink-log.js';
+import { LIMITS } from '../lib/config.js';
+import { BacklinkChecks } from './backlink-checks.js';
+import { Submissions } from './submissions.js';
 import { projectId, projectEditTarget, projectProgress, projectResourceResults } from '../lib/projects.js';
 import { CollectController } from './collect.js';
 import { PublishAssistant } from './publish.js';
@@ -13,13 +17,15 @@ import { testKey } from '../lib/openrouter.js';
 import { aiHasKey, activeAiProvider } from '../lib/ai-provider.js';
 
 const ALARM_TICK = 'bcm-tick';
+const ALARM_CHECKS = 'bcm-backlink-checks';
 
 // 点击工具栏图标直接打开侧边栏（无 popup）
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch((e) => {
   console.error('[BCM] sidePanel behavior error', e);
 });
 
-let collect, publish;
+let collect, publish, checks, submissions;
+let clearingData = false;
 
 function ensureControllers() {
   // 控制器统一以 notify(['a','b']) 数组形式传 key；此处展开后交给 save
@@ -29,6 +35,12 @@ function ensureControllers() {
   };
   if (!collect) collect = new CollectController(notify);
   if (!publish) publish = new PublishAssistant(notify);
+  if (!checks) checks = new BacklinkChecks(notify);
+  if (!submissions) submissions = new Submissions(publish, checks, notify);
+}
+
+async function ensureCheckAlarm() {
+  if (!chrome.alarms.get || !await chrome.alarms.get(ALARM_CHECKS)) chrome.alarms.create(ALARM_CHECKS, { periodInMinutes: 5 });
 }
 
 /** 当前「当前任务」的目标地址（与发布口径一致：缺省回落到设置里的身份网址） */
@@ -39,6 +51,7 @@ function taskTargetUrl(st = getState()) {
 async function updateAssistantTask(task) {
   const st = getState();
   if (['targetUrl', 'siteIntro', 'mainKeyword'].some((k) => (task[k] || '') !== (st.assistantTask[k] || ''))) {
+    if (submissions) await submissions.stop('项目已切换');
     if (publish) await publish.cancelOperation();
     st.publishRuntime = null;
   }
@@ -56,12 +69,13 @@ async function snapshot() {
   const st = getState();
   // 可用资源 = analysis 表命中结论的记录（不经内存态）；同一 url 可能被多个目标域名收集到，按 url 去重合并：
   // 任一记录停用即停用，对当前任务目标地址发布过即标 published
-  const [analysis, published, seeds, projects, skips] = await Promise.all([
+  const [analysis, published, seeds, projects, skips, attempts] = await Promise.all([
     idbGetAll('analysis').catch(() => []),
     idbGetAll('published').catch(() => []),
     idbGetAll('seeds').catch(() => []),
     idbGetAll('projects').catch(() => []),
     idbGetAll('projectSkips').catch(() => []),
+    idbGetAll('publishAttempts').catch(() => []),
   ]);
   const publishedUrls = publishedUrlSet(published, st);
   const annotations = resourceAnnotationMap(analysis);
@@ -95,7 +109,15 @@ async function snapshot() {
     }
   }
   const resources = [...byUrl.values()];
+  const checkRecords = published.filter((r) => r.backlinkCheck && projectId(r.targetUrl) === projectId(taskTargetUrl(st)));
   return {
+    publishBatch: st.publishBatch,
+    submissionAttempts: attempts.filter((a) => projectId(a.targetUrl) === projectId(taskTargetUrl(st)))
+      .map(({ commentText, baselineMessages, baselineMatches, ...a }) => a),
+    backlinkStats: backlinkStats(checkRecords),
+    backlinkRecords: checkRecords.sort((a,b) => b.backlinkCheck.publishedAt - a.backlinkCheck.publishedAt).slice(0,20)
+      .map((r) => ({ ...backlinkRow(r), url: r.url, targetUrl: r.targetUrl, error: r.backlinkCheck.error || '',
+        nextCheckAt: r.backlinkCheck.nextCheckAt, weekChecked: r.backlinkCheck.weekChecked })),
     collect: {
       status: st.collectState.status,
       mode: st.collectState.mode || 'collect',
@@ -160,6 +182,8 @@ async function snapshot() {
       minAscore: st.settings.minAscore,
       logEnabled: st.settings.logEnabled !== false,
       aiTimeoutMs: st.settings.aiTimeoutMs, // 助手页步骤按钮看门狗用（aiTimeoutMs * 3 + 30000）
+      publishMode: st.settings.publishMode,
+      publishLimit: st.settings.publishLimit,
     },
   };
 }
@@ -253,10 +277,20 @@ async function refreshCollectStatsFromIdb() {
 async function handleMessage(msg, sender) {
   await load();
   ensureControllers();
+  if (clearingData && msg.type !== 'getSnapshot') return { ok: false, error: '正在停止任务并清空数据，请稍候' };
+
+  if (['pub:navigate', 'pub:openResource', 'pickNextResource', 'pub:step', 'pub:markPublished', 'project:skip', 'pub:cancel', 'pub:markInvalid'].includes(msg.type)) {
+    const pending = (await idbGetAll('publishAttempts')).find((a) => a.state === 'submitting'
+      && (msg.expectedTabId == null || a.tabId === msg.expectedTabId));
+    if (pending) return { ok: false, error: '本条正在等待提交结果，不能导航、重填或重复登记；可停止后续接续' };
+  }
 
   switch (msg.type) {
     // ---- Popup 拉取与控制 ----
     case 'getSnapshot':
+      await ensureCheckAlarm();
+      // SW 回收后只恢复正在提交的结果探测，不再发起点击。
+      for (const a of await idbGetAll('publishAttempts')) if (a.state === 'submitting') void submissions.monitor(a);
       await refreshCollectStatsFromIdb();
       return { ok: true, snapshot: await snapshot() };
 
@@ -540,14 +574,20 @@ async function handleMessage(msg, sender) {
     }
 
     case 'clearData': {
-      await collect.stop();
-      // 不能在正分析的页面还会写 IDB 时清空，否则旧任务会把删除的数据写回来
-      for (let i = 0; i < 180 && (collect.busy || collect.scraping || collect.opening); i++) await sleep(250);
-      if (collect.busy || collect.scraping || collect.opening) return { ok: false, error: '收集任务仍在停止，请稍后重试清空' };
-      await clearAll();
-      ensureAlarm(false);
-      broadcast();
-      return { ok: true, snapshot: await snapshot() };
+      clearingData = true;
+      try {
+        await publish.cancelOperation();
+        await submissions.shutdown();
+        await checks.shutdown();
+        await collect.stop();
+        // 等待已有写入收尾后清空，旧任务不能把记录重新写回。
+        for (let i = 0; i < 180 && (collect.busy || collect.scraping || collect.opening); i++) await sleep(250);
+        if (collect.busy || collect.scraping || collect.opening) return { ok: false, error: '收集任务仍在停止，请稍后重试清空' };
+        await clearAll();
+        ensureAlarm(false);
+        broadcast();
+        return { ok: true, snapshot: await snapshot() };
+      } finally { clearingData=false;checks=null;submissions=null;ensureControllers(); }
     }
 
     case 'clearLogs': {
@@ -561,6 +601,8 @@ async function handleMessage(msg, sender) {
       // 设置唯一写入口：options 页与 popup 都走这里，避免直接写 storage 被后台内存态覆盖
       const st = getState();
       const patch = msg.patch || {};
+      if (['manual', 'auto'].includes(patch.publishMode)) st.settings.publishMode = patch.publishMode;
+      if (patch.publishLimit != null) st.settings.publishLimit = Math.max(1, Math.min(100, Math.floor(Number(patch.publishLimit) || 10)));
       if (patch.language) st.settings.language = patch.language === 'en' ? 'en' : 'zh';
       if (patch.summaryLang) st.settings.summaryLang = patch.summaryLang === 'en' ? 'en' : 'zh';
       if (typeof patch.logEnabled === 'boolean') st.settings.logEnabled = patch.logEnabled;
@@ -636,11 +678,63 @@ async function handleMessage(msg, sender) {
     case 'pub:markPublished': {
       // 助手页「标注为已发过」：往 published 表补一条记录（主键 [url, 当前任务目标地址]）；
       // domain = 面板「定位同行网站」输入框的同行域名（空则回落会话 refDomain）
-      return await publish.markAsPublished(msg.domain, {
+      const result = await publish.markAsPublished(msg.domain, {
         resourceUrl: msg.resourceUrl, expectedTabId: msg.expectedTabId, expectedTargetUrl: msg.expectedTargetUrl,
         requirePrepared: msg.requirePrepared,
         status: msg.status, note: msg.note,
       });
+      if (result.ok) {
+        const last = getState().lastPublish, key = [last.url, last.targetUrl];
+        const attempt = await idbGet('publishAttempts', key);
+        await idbUpdate('published', key, (row) => row ? { ...row, backlinkCheck: row.backlinkCheck || newBacklinkCheck(attempt?.clickedAt || Date.now()) } : row);
+        if (attempt && attempt.state !== 'confirmed') {
+          await idbPut('publishAttempts', { ...attempt, state: 'confirmed', result: msg.status || 'manual', finishedAt: Date.now() });
+          getState().publishBatch = countSubmission(getState().publishBatch, attempt);
+          await save('publishBatch');
+        }
+        checks.enqueue(last.url, last.targetUrl);
+        return { ...result, snapshot: await snapshot() };
+      }
+      return result;
+    }
+
+    case 'pub:startBatch':
+      await submissions.start(msg.mode, msg.limit);
+      return { ok: true, snapshot: await snapshot() };
+    case 'pub:stopBatch':
+      await submissions.stop();
+      return { ok: true, snapshot: await snapshot() };
+    case 'pub:armSubmission':
+      return await submissions.arm(msg);
+    case 'pub:submissionClicked':
+      return await submissions.clicked(msg, sender);
+    case 'backlink:export': {
+      const records = (await idbGetAll('published')).filter((r) => r.backlinkCheck && projectId(r.targetUrl) === projectId(taskTargetUrl()));
+      return { ok: true, csv: backlinkCsv(records) };
+    }
+    case 'backlink:recheck': {
+      const row = await idbGet('published', [msg.url, msg.targetUrl]);
+      if (!row?.backlinkCheck) return { ok: false, error: '回查记录不存在' };
+      await idbUpdate('published', [row.url,row.targetUrl], (current) => current?.backlinkCheck
+        ? { ...current, backlinkCheck: { ...current.backlinkCheck, manualRequested:true, nextCheckAt:Date.now() } } : current);
+      checks.enqueue(row.url, row.targetUrl);
+      return { ok: true };
+    }
+    case 'backlink:note': {
+      await idbUpdate('published', [msg.url, msg.targetUrl], (row) => row ? { ...row, comment: String(msg.note || '').trim() } : row);
+      return { ok: true, snapshot: await snapshot() };
+    }
+    case 'backlink:cleanup': {
+      // 用户先导出后明确点击清理；仅移除回查详情，不删除发布历史和防重复依据。
+      const cutoff = Date.now() - LIMITS.backlinkRetentionMs;
+      for (const row of await idbGetAll('published')) if (row.backlinkCheck?.publishedAt < cutoff
+        && projectId(row.targetUrl) === projectId(taskTargetUrl())) {
+        await idbUpdate('published', [row.url, row.targetUrl], (current) => {
+          if (!current) return current;
+          const { backlinkCheck, ...history } = current; return history;
+        });
+      }
+      return { ok: true, snapshot: await snapshot() };
     }
 
     case 'pub:addResource': {
@@ -656,10 +750,14 @@ async function handleMessage(msg, sender) {
 
     case 'pub:step': {
       // 助手页的步骤按钮：获取标题与摘要 / 识别表单 / 生成评论 / 填写表单（对当前激活标签页）
+      await submissions.cancelArmed(msg.expectedTabId);
+      if ((await idbGetAll('publishAttempts')).some((a)=>a.tabId===msg.expectedTabId && a.state==='submitting')) return {ok:false,error:'本条已经点击提交，请先等待结果'};
       return await publish.onStep(msg.step, msg.expectedTabId, msg.operationId, msg.expectedUrl, msg.sourceUrl, msg.expectedTargetUrl, msg.expectedDocumentId);
     }
 
     case 'pub:cancel':
+      await submissions.cancelArmed(msg.expectedTabId, msg.operationId);
+      if ((await idbGetAll('publishAttempts')).some((a)=>a.tabId===msg.expectedTabId && a.state==='submitting')) return {ok:false,error:'本条已经点击提交，请先等待结果'};
       return await publish.cancelOperation(msg.operationId, msg.resourceUrl, msg.expectedTabId);
 
     case 'pub:ready': {
@@ -719,6 +817,9 @@ async function handleMessage(msg, sender) {
       const id = projectId(msg.targetUrl);
       if (!id || id !== projectId(getState().assistantTask.targetUrl)) return { ok: false, error: '当前项目已改变' };
       await idbDelete('projectSkips', [id, msg.url]);
+      const attemptKey=[pageUrl(msg.url),id];
+      await idbUpdate('publishAttempts',attemptKey,(a)=>a?.state==='failed'
+        ? {...a,state:'cancelled',reason:'用户明确重新加入待处理'} : a);
       return { ok: true, snapshot: await snapshot() };
     }
 
@@ -736,6 +837,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // ---- 保活 / 断点续跑（收集队列；发布由助手页对当前标签页驱动，无后台循环）----
 chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === ALARM_CHECKS) {
+    void load().then(() => { ensureControllers(); return checks.due(); }).catch(console.error);
+    return;
+  }
   if (alarm.name !== ALARM_TICK) return;
   (async () => {
     await load();
@@ -754,6 +859,9 @@ chrome.runtime.onInstalled.addListener(() => {
   (async () => {
     await load();
     ensureControllers();
+    chrome.alarms.create(ALARM_CHECKS, { periodInMinutes: 5 });
+    await submissions.recover();
+    void checks.due();
     await refreshCollectStatsFromIdb();
     const st = getState();
     // 断点续跑：running 队列与滚雪球 idle 过渡态都可恢复
@@ -765,6 +873,9 @@ chrome.runtime.onStartup.addListener(() => {
   (async () => {
     await load();
     ensureControllers();
+    chrome.alarms.create(ALARM_CHECKS, { periodInMinutes: 5 });
+    await submissions.recover();
+    void checks.due();
     await refreshCollectStatsFromIdb();
     const st = getState();
     if (!isIdle()) { ensureAlarm(true); collect.resume(); }

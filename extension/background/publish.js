@@ -23,7 +23,7 @@
  */
 import { getState, addLog } from '../lib/storage.js';
 import { PUBLISH_SELECTORS, SUBMIT_HINTS, LIMITS } from '../lib/config.js';
-import { idbGet, idbPut, idbPutAll, idbGetAll } from '../lib/idb.js';
+import { idbGet, idbPut, idbPutAll, idbGetAll, idbUpdate } from '../lib/idb.js';
 import { fmtDateTime, samePageUrl, classifySubmitResult, sleep, waitTabComplete, abortable, resourceAnnotationMap } from '../lib/util.js';
 import { projectId } from '../lib/projects.js';
 import { detectForm, generateComment, generateIdentity, summarizeArticle, translateComment } from '../lib/openrouter.js';
@@ -804,8 +804,7 @@ export class PublishAssistant {
     if (!text) return { ok: false, error: '备注内容为空' };
     getState().lastPublish = { ...lp, note: text };
     try {
-      const row = await idbGet('published', [lp.url, lp.targetUrl]);
-      if (row) await idbPut('published', { ...row, comment: text });
+      await idbUpdate('published', [lp.url, lp.targetUrl], (row) => row ? { ...row, comment: text } : row);
     } catch { /* published 表同步失败不影响备注保存 */ }
     addLog('publish', `上次发布备注已保存：${text}`, 'info', lp.url);
     await this.notify(['lastPublish', 'logs']);

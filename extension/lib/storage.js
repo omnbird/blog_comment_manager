@@ -37,6 +37,8 @@ const state = {
   assistantTask: EMPTY_ASSISTANT_TASK(),
   publishRuntime: null,  // 助手会话状态 {resourceUrl, tabId, stage, refDomain, uiStatus, manual}
   lastPublish: null,     // 上次人工确认的发布 {url, targetUrl, taskName, publishedAt, note}（备注标记对象）
+  publishBatch: null,
+  backlinkWorker: null, // 回查专用标签引用，SW 回收后清理并恢复到期任务
   logs: [],              // {t, src, msg, level, url}
   loaded: false,
 };
@@ -59,6 +61,8 @@ export async function load() {
       assistantTask: { ...EMPTY_ASSISTANT_TASK(), ...(saved.assistantTask || {}) },
       publishRuntime: saved.publishRuntime || null,
       lastPublish: saved.lastPublish || null,
+      publishBatch: saved.publishBatch || null,
+      backlinkWorker: saved.backlinkWorker || null,
       logs: saved.logs || [],
     });
   }
@@ -109,7 +113,7 @@ export function save(...keys) {
 }
 
 async function persist(keys) {
-  const all = ['settings', 'collectState', 'assistantTask', 'publishRuntime', 'lastPublish', 'logs'];
+  const all = ['settings', 'collectState', 'assistantTask', 'publishRuntime', 'lastPublish', 'publishBatch', 'backlinkWorker', 'logs'];
   // 兼容 save(['a','b']) 数组传参：展平后再筛合法 key（多元素数组会被对象键 coercion 成 "a,b" 垃圾键）
   const flat = keys.flat().filter((k) => all.includes(k));
   const list = flat.length ? flat : all;
@@ -135,9 +139,11 @@ export async function clearAll() {
   state.assistantTask = EMPTY_ASSISTANT_TASK();
   state.publishRuntime = null;
   state.lastPublish = null;
+  state.publishBatch = null;
+  state.backlinkWorker = null;
   state.logs = [];
   // 等待清空所有表后才回包，否则快照仍能读到旧记录、后台残留任务也可能再次写回
-  await Promise.all(['backlinks', 'analysis', 'published', 'templates', 'seeds', 'projects', 'projectSkips'].map((s) => idbClear(s)));
+  await Promise.all(['backlinks', 'analysis', 'published', 'templates', 'seeds', 'projects', 'projectSkips', 'publishAttempts'].map((s) => idbClear(s)));
 }
 
 // ---------- 日志 ----------

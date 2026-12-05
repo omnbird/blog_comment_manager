@@ -281,6 +281,7 @@
       const submitBtn = findSubmitIn(scopeEl, form.submit, true);
 
       lastFill = {
+        scope: scopeEl, submitButton: submitBtn, candidateId: cfg.candidateId, form,
         submitSel: form.submit || '',
         profileUrlSel: profileOnly ? form.url : '',
         formSelector: form.formSelector || '',
@@ -412,6 +413,52 @@
     unmark();
     unmarkForm();
     lastFill = null;
+    disarmSubmission();
+  }
+
+  /** 只监听本次已验证候选表单；人工提交不 preventDefault，不改网站事件顺序。 */
+  function disarmSubmission() {
+    const w = window.__BCM_SUBMISSION__;
+    if (w?.dispose) w.dispose();
+    delete window.__BCM_SUBMISSION__;
+    return { ok: true, clickedAt: w?.clickedAt || 0, ...w?.clickInfo };
+  }
+  function watchSubmission(cfg) {
+    disarmSubmission();
+    if (!lastFill?.scope?.isConnected || !lastFill.submitButton?.isConnected)
+      return { ok: false, error: '填表后网页已变化，请重新准备' };
+    const valid = validateForm({ form: lastFill.form, candidateId: lastFill.candidateId });
+    if (!valid.ok) return valid;
+    const btn = lastFill.submitButton, scope = lastFill.scope;
+    const clicked = () => {
+      const w = window.__BCM_SUBMISSION__;
+      if (!w || w.clicked) return;
+      w.clicked = true; w.clickedAt = Date.now(); w.lastMutation = w.clickedAt;
+      const field = q(lastFill?.form.comment,scope);
+      const commentText = field ? (field.isContentEditable ? field.innerHTML : field.value) : '';
+      const baseline = window.__BCM_CHECK__?.read({...cfg.checker,commentText});
+      w.clickInfo={commentText,baselineMatches:baseline?.matches.length};
+      void chrome.runtime.sendMessage({ type: 'pub:submissionClicked', id: cfg.id, clickedAt: w.clickedAt, ...w.clickInfo }).catch(() => {});
+    };
+    const click = (e) => { if (e.target === btn || btn.contains(e.target)) clicked(); };
+    const submitted = (e) => { if (e.target === scope || scope.contains(e.target)) clicked(); };
+    scope.addEventListener('click', click, true); scope.addEventListener('submit', submitted, true);
+    const observer = new MutationObserver(() => { if (window.__BCM_SUBMISSION__) window.__BCM_SUBMISSION__.lastMutation = Date.now(); });
+    observer.observe(scope.parentElement || scope, { childList: true, subtree: true, characterData: true, attributes: true });
+    window.__BCM_SUBMISSION__ = { id: cfg.id, clicked: false, lastMutation: 0,
+      dispose: () => { scope.removeEventListener('click', click, true); scope.removeEventListener('submit', submitted, true); observer.disconnect(); } };
+    return { ok: true };
+  }
+  function submitPrepared(cfg) {
+    const w = window.__BCM_SUBMISSION__;
+    if (!w || w.id !== cfg.id) return { ok: false, uncertain: true, error: '会话已改变，请核对原页，未重复点击' };
+    if (w.clicked) return { ok: true, alreadyClicked: true };
+    const btn = lastFill?.submitButton;
+    if (!btn || !lastFill.scope.contains(btn) || !editable(btn)) return { ok: false, error: '提交入口已改变或不可点击' };
+    const form = btn.form || btn.closest('form');
+    if (form && !form.checkValidity()) return { ok: false, error: '网页表单校验未通过，请人工检查' };
+    btn.click();
+    return { ok: true };
   }
 
   // ---------- submit：点击提交 ----------
@@ -487,5 +534,5 @@
     }
   }
 
-  window.__BCM_PUB__ = { detect, markCandidate, validateForm, fill, submit, probeSubmit, cleanup, markForm, locateLink };
+  window.__BCM_PUB__ = { detect, markCandidate, validateForm, fill, submit, probeSubmit, cleanup, markForm, locateLink, watchSubmission, disarmSubmission, submitPrepared };
 })();
