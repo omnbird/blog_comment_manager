@@ -601,3 +601,25 @@ test('每日锚文本配置通过消息保存并回读，人工提交沿用实�
     assert.equal(r.snapshot.dailyPlan.targets.find((t)=>t.targetUrl===inner).anchorDone,1);
   } finally { chrome.tabs.query=query; }
 });
+
+test('定时任务入口读取真实 Chrome alarm 和持久排期，展示全项目且不触发执行',async()=>{
+  const {idbPut}=await import('../extension/lib/idb.js');
+  const home='https://scheduled.example',targetUrl=home+'/page',url='https://scheduled-blog.example/post';
+  const at=Date.now()+86400000;
+  await idbPut('projects',{id:home,name:'定时项目',targetUrl:home});
+  await idbPut('published',{url,targetUrl,projectId:home,backlinkCheck:{publishedAt:Date.now(),nextCheckAt:at,firstChecked:false,error:''}});
+  const get=chrome.alarms.get,create=chrome.alarms.create;let created=0;
+  chrome.alarms.create=()=>{created++;};
+  chrome.alarms.get=async(name)=>{assert.equal(name,'bcm-backlink-checks');return {scheduledTime:at-1000};};
+  try {
+    let result=await sendMsg({type:'scheduledTasks:get'});
+    assert.equal(result.ok,true);assert.equal(result.scheduler.registered,true);assert.equal(result.scheduler.nextWakeAt,at-1000);
+    const task=result.tasks.find((r)=>r.url===url);
+    assert.equal(task.targetUrl,targetUrl);assert.equal(task.projectName,'定时项目');assert.equal(task.state,'waiting');
+    chrome.alarms.get=async()=>undefined;
+    result=await sendMsg({type:'scheduledTasks:get'});assert.equal(result.scheduler.registered,false);
+    chrome.alarms.get=async()=>{throw new Error('不可读取');};
+    result=await sendMsg({type:'scheduledTasks:get'});assert.equal(result.scheduler.registered,null);
+    assert.equal(created,0);
+  } finally {chrome.alarms.get=get;chrome.alarms.create=create;}
+});

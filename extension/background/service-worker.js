@@ -17,6 +17,8 @@ import { PublishAssistant } from './publish.js';
 import { testKey } from '../lib/openrouter.js';
 import { aiHasKey, activeAiProvider } from '../lib/ai-provider.js';
 
+import { scheduledChecks } from '../lib/scheduled-checks.js';
+
 const ALARM_TICK = 'bcm-tick';
 const ALARM_CHECKS = 'bcm-backlink-checks';
 
@@ -41,7 +43,7 @@ function ensureControllers() {
 }
 
 async function ensureCheckAlarm() {
-  if (!chrome.alarms.get || !await chrome.alarms.get(ALARM_CHECKS)) chrome.alarms.create(ALARM_CHECKS, { periodInMinutes: 5 });
+  if (!chrome.alarms.get || !await chrome.alarms.get(ALARM_CHECKS)) chrome.alarms.create(ALARM_CHECKS, { periodInMinutes: LIMITS.backlinkAlarmMinutes });
 }
 
 /** 当前「当前任务」的目标地址（与发布口径一致：缺省回落到设置里的身份网址） */
@@ -388,6 +390,18 @@ async function handleMessage(msg, sender) {
       });
       broadcast();
       return { ok: true, snapshot: await snapshot() };
+    }
+
+    case 'scheduledTasks:get': {
+      const [records, projects, alarm] = await Promise.all([
+        idbGetAll('published'), idbGetAll('projects'),
+        chrome.alarms.get ? chrome.alarms.get(ALARM_CHECKS).then((value) => ({ registered: !!value, nextWakeAt: value?.scheduledTime || 0 })).catch(() => ({ registered: null, nextWakeAt: 0 }))
+          : Promise.resolve({ registered: null, nextWakeAt: 0 }),
+      ]);
+      return { ok: true, ...scheduledChecks(records, projects, { current: checks.currentJob,
+        queued: [...checks.queue.values()], worker: getState().backlinkWorker }),
+        scheduler: { ...alarm, ...getState().backlinkScheduler, scanning: !!checks.scanning,
+          periodMinutes: LIMITS.backlinkAlarmMinutes }, updatedAt: Date.now() };
     }
 
     case 'dailyPlan:get': {
@@ -932,7 +946,7 @@ chrome.runtime.onInstalled.addListener(() => {
   (async () => {
     await load();
     ensureControllers();
-    chrome.alarms.create(ALARM_CHECKS, { periodInMinutes: 5 });
+    chrome.alarms.create(ALARM_CHECKS, { periodInMinutes: LIMITS.backlinkAlarmMinutes });
     await submissions.recover();
     void checks.due();
     await refreshCollectStatsFromIdb();
@@ -946,7 +960,7 @@ chrome.runtime.onStartup.addListener(() => {
   (async () => {
     await load();
     ensureControllers();
-    chrome.alarms.create(ALARM_CHECKS, { periodInMinutes: 5 });
+    chrome.alarms.create(ALARM_CHECKS, { periodInMinutes: LIMITS.backlinkAlarmMinutes });
     await submissions.recover();
     void checks.due();
     await refreshCollectStatsFromIdb();

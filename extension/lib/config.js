@@ -41,6 +41,8 @@ export const LIMITS = {
   dailyPlanMaxCount: 100,
   dailyAnchorRepeatLimit: 2, // 同项目同一天，跨目标页共用锚文本上限
   dailyAnchorMaxLength: 200,
+  backlinkAlarmMinutes: 5,
+  scheduledTasksRefreshMs: 10000,
   backlinkFirstMs: 24 * 60 * 60 * 1000,
   backlinkHistoryLimit: 20,
   submissionTimeoutMs: 45000,

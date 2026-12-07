@@ -39,17 +39,35 @@ export function ownsCheckTab(worker,tab,sessionToken) {
 }
 export class BacklinkChecks {
   constructor(notify) { this.notify = notify; this.queue = new Map(); this.running = false; this.disposed = false; }
-  async due() {
-    if (this.disposed) return;
-    const rows = await idbGetAll('published');
-    for (let r of rows) {
-      if (r.backlinkCheck && r.backlinkCheck.scheduleVersion !== 2) {
-        r = await idbUpdate('published', [r.url, r.targetUrl], (row) => row?.backlinkCheck ? { ...row, backlinkCheck: {
-          ...row.backlinkCheck, ...nextBacklinkCheck(row.backlinkCheck, row.backlinkCheck.checkedAt || row.backlinkCheck.publishedAt),
-          ...(row.backlinkCheck.manualRequested ? { nextCheckAt: Date.now() } : {}),
-          everVisible: !!row.backlinkCheck.everVisible || row.backlinkCheck.status === 'visible' } } : row);
+  due() {
+    if (this.disposed) return Promise.resolve();
+    if (this.scanning) return this.scanTask;
+    this.scanTask = this.scanDue();
+    return this.scanTask;
+  }
+  async scanDue() {
+    this.scanning = true;
+    getState().backlinkScheduler = { startedAt: Date.now(), finishedAt: 0, error: '' };
+    try {
+      await save('backlinkScheduler');
+      const rows = await idbGetAll('published');
+      for (let r of rows) {
+        if (this.disposed) break;
+        if (r.backlinkCheck && r.backlinkCheck.scheduleVersion !== 2) {
+          r = await idbUpdate('published', [r.url, r.targetUrl], (row) => row?.backlinkCheck ? { ...row, backlinkCheck: {
+            ...row.backlinkCheck, ...nextBacklinkCheck(row.backlinkCheck, row.backlinkCheck.checkedAt || row.backlinkCheck.publishedAt),
+            ...(row.backlinkCheck.manualRequested ? { nextCheckAt: Date.now() } : {}),
+            everVisible: !!row.backlinkCheck.everVisible || row.backlinkCheck.status === 'visible' } } : row);
+        }
+        if (r?.backlinkCheck?.nextCheckAt && r.backlinkCheck.nextCheckAt <= Date.now()) this.enqueue(r.url, r.targetUrl, !r.backlinkCheck.manualRequested);
       }
-      if (r?.backlinkCheck?.nextCheckAt && r.backlinkCheck.nextCheckAt <= Date.now()) this.enqueue(r.url, r.targetUrl, !r.backlinkCheck.manualRequested);
+      getState().backlinkScheduler.finishedAt = Date.now();
+    } catch (e) {
+      getState().backlinkScheduler.error = e.message;
+      throw e;
+    } finally {
+      this.scanning = false;
+      if (!this.disposed) await save('backlinkScheduler');
     }
   }
   enqueue(url, targetUrl, automatic = false) {
@@ -70,7 +88,9 @@ export class BacklinkChecks {
       while (this.queue.size && !this.disposed) {
         const [key, job] = this.queue.entries().next().value;
         // 执行期间保留 key，连点重查合并，不创建重复记录。
+        this.currentJob = job;
         try { this.currentTask = this.check(job); await this.currentTask; } catch { /* check 内保存错误，下一次到期重试 */ }
+        this.currentJob = null;
         this.queue.delete(key);
       }
     } finally { this.running = false; }
@@ -107,6 +127,7 @@ export class BacklinkChecks {
   }
   async shutdown() {
     this.disposed = true; this.queue.clear();
+    await this.scanTask?.catch(()=>{});
     const worker = getState().backlinkWorker;
     if (worker) await this.closeWorker(worker);
     await this.currentTask?.catch(()=>{});

@@ -15,6 +15,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<
 const host = (url) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; } };
 let snapshot = null, view = 'projects', queue = [], library = [], session = null;
 let transitionBusy = false, editingProjectId = '', projectSaving = false;
+let scheduledData = null, scheduledLoading = false, scheduledLimit = 60;
 let dailyEditor = null, dailyRequest = 0, dailySaving = false, checkLimit = 60;
 let libraryLimit = 60, historyLimit = 60, activeTab = null, currentLanguage = '';
 let projectSwitch = 0, queueRequest = 0, annotationUrl = '', annotationsSaving = false;
@@ -565,6 +566,27 @@ function renderHistory() {
   $('#history-list').innerHTML=rows.slice(0,historyLimit).map((r)=>`<article class="history-row"><div class="history-head"><span class="badge ${esc(r.status)}">${resultLabel(r)}</span><small>${esc(r.publishedAt || new Date(r.skippedAt).toLocaleDateString())}</small></div><p>${esc(r.url)}</p><p class="meta">${esc(t('currentTarget',{url:r.targetUrl}))}</p>${r.comment?`<p class="meta">${esc(r.comment)}</p>`:''}${['skipped','failed'].includes(r.status)?`<button class="text-button" data-retry="${esc(r.url)}" data-retry-target="${esc(r.targetUrl)}">${t('projectRetry')}</button>`:''}</article>`).join('') || `<div class="empty-state"><p>${t('projectResultsEmpty')}</p></div>`;
   $('#more-history').hidden=rows.length<=historyLimit;
 }
+function renderScheduledTasks() {
+  if (!scheduledData) return;
+  const data = scheduledData, scheduler = data.scheduler;
+  $('#scheduled-help').textContent = t('scheduledHelp',{minutes:scheduler.periodMinutes,seconds:LIMITS.scheduledTasksRefreshMs/1000});
+  const time = (at) => at ? new Date(at).toLocaleString() : t('schedulerNone');
+  const alarmKey = scheduler.registered === true ? 'schedulerRegistered' : scheduler.registered === false ? 'schedulerMissing' : 'schedulerUnknown';
+  const scan = scheduler.scanning ? t('schedulerScanning') : scheduler.startedAt && !scheduler.finishedAt && !scheduler.error
+    ? t('schedulerInterrupted') : t('schedulerScan', {time:time(scheduler.finishedAt)});
+  $('#scheduler-status').innerHTML = `<strong>${esc(t(alarmKey))}</strong><p>${esc(t('schedulerWake',{time:time(scheduler.nextWakeAt)}))}</p><p>${esc(scan)}</p>${scheduler.error ? `<p class="daily-warning">${esc(scheduler.error)}</p>` : ''}<p>${esc(t('scheduledSummary',{pending:data.scheduled,due:data.overdue,running:data.running,errors:data.errors}))}</p>`;
+  const rows = data.tasks.filter((r) => $('#scheduled-filter').value === 'all' || r.state !== 'completed' || r.error);
+  $('#scheduled-list').innerHTML = rows.slice(0,scheduledLimit).map((r) => `<article class="check-row"><strong>${esc(t('scheduledState_'+r.state))} · ${esc(t('scheduledStage_'+r.stage))}</strong><p>${esc(t('scheduledProject',{name:r.projectName}))}</p><p>${esc(r.url)}</p><p class="meta">${esc(t('currentTarget',{url:r.targetUrl}))}</p><p>${esc(r.nextCheckAt ? t('scheduledAt',{time:time(r.nextCheckAt)}) : t('scheduledNoNext'))}</p><p>${esc(t('scheduledLastAttempt',{time:time(r.lastAttemptAt)}))}</p>${r.error ? `<p class="daily-warning">${esc(r.error)}</p>` : ''}</article>`).join('') || `<p class="scope-hint">${esc(t('scheduledEmpty'))}</p>`;
+  $('#more-scheduled').hidden = rows.length <= scheduledLimit;
+  $('#scheduled-updated').textContent = t('scheduledUpdated',{time:time(data.updatedAt)});
+}
+async function loadScheduledTasks() {
+  if (scheduledLoading) return;
+  scheduledLoading = true; $('#refresh-scheduled').disabled = true;
+  try { scheduledData = await rpc({type:'scheduledTasks:get'}); renderScheduledTasks(); }
+  catch(e) { $('#scheduled-updated').textContent = t('scheduledReadError',{error:e.message}); }
+  finally { scheduledLoading = false; $('#refresh-scheduled').disabled = false; }
+}
 function renderBacklinks() {
   const stats=snapshot.backlinkStats || {total:0,domains:0,dofollow:0,hidden:0};
   $('#backlink-stats').innerHTML=[['checkTotal',stats.total],['checkDomains',stats.domains],['checkDofollow',stats.dofollow],['checkHidden',stats.hidden]]
@@ -628,6 +650,10 @@ function bind() {
   };
   $('#check-filter').onchange = () => { checkLimit=60;renderBacklinks(); };
   $('#more-checks').onclick = () => { checkLimit+=60;renderBacklinks(); };
+  $('#scheduled-tasks').onclick=()=>{scheduledLimit=60;$('#scheduled-dialog').showModal();void loadScheduledTasks();};
+  $('#refresh-scheduled').onclick=()=>{void loadScheduledTasks();};
+  $('#scheduled-filter').onchange=()=>{scheduledLimit=60;renderScheduledTasks();};
+  $('#more-scheduled').onclick=()=>{scheduledLimit+=60;renderScheduledTasks();};
   $('#show-backlinks').onclick=()=>{renderBacklinks();$('#backlinks-dialog').showModal();};
   $('#export-checks').onclick=async()=>{try{const r=await rpc({type:'backlink:export'});const name=host(task().targetUrl).replace(/\.[^.]+$/,'') || 'project';const date=new Date();const stamp=[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('');download(r.csv,`${name}-backlinks-${stamp}.csv`);exportedCheckTarget=task().targetUrl;renderBacklinks();}catch(e){toast(e.message,true);}};
   $('#cleanup-checks').onclick=async()=>{try{await rpc({type:'backlink:cleanup'});exportedCheckTarget='';renderBacklinks();}catch(e){toast(e.message,true);}};
@@ -723,4 +749,5 @@ async function init() {
 }
 window.addEventListener('pagehide',()=>{void chrome.runtime.sendMessage({type:'pub:stopBatch'}).catch(()=>{});});
 setInterval(()=>{if(session && currentAttempt() && ['armed','submitting'].includes(currentAttempt().state))void rpc({type:'getSnapshot'}).catch(()=>{});},2000);
+setInterval(()=>{if($('#scheduled-dialog').open)void loadScheduledTasks();},LIMITS.scheduledTasksRefreshMs);
 void init();

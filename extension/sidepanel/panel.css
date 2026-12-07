@@ -1237,3 +1237,6 @@ footer .text-button,footer select {
 
 .daily-target-row .anchor-config { grid-column:1/-1; }
 .daily-target-row textarea { width:100%; margin-top:8px; resize:vertical; }
+
+#app-footer { flex-wrap:wrap; }
+#scheduled-list p { overflow-wrap:anywhere; }
