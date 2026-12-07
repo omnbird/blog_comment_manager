@@ -345,3 +345,11 @@ test('配置锚文本时拒绝额外链接和多个占位符，最多重试一�
   const safe=buildCommentWithLink('{{LINK:other}}','https://example.com/?a=1&b=2','fallback','brand & "name"');
   assert.ok(safe.includes('>brand &amp; &quot;name&quot;</a>'));
 });
+
+
+test('身份生成保留已选品牌名字，忽略模型返回的随机人名，邮箱仍按原流程生成',async()=>{
+  const {generateIdentity}=await import('../extension/lib/openrouter.js');
+  stubFetch(JSON.stringify({name:'Random Reader',email:'reader@example.com'}));
+  const identity=await generateIdentity({title:'Example',text:'Details',name:'hint answer'});
+  assert.equal(identity.name,'hint answer');assert.equal(identity.email,'reader@example.com');
+});

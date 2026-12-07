@@ -593,6 +593,10 @@ test('评论生成只按正文外链证据决定带链接，有网址栏也不�
   st.settings.openrouterKey = 'test-key';
   st.settings.summaryLang = 'zh';
   st.assistantTask = { targetUrl: 'https://target.example' };
+  const {idbPut} = await import('../extension/lib/idb.js');
+  const {localDay} = await import('../extension/lib/daily-plan.js');
+  await idbPut('projects',{id:'https://target.example',targetUrl:'https://target.example'});
+  await idbPut('dailyPlans',{projectId:'https://target.example',date:localDay(),targets:[{targetUrl:'https://target.example',count:10,anchors:['My Brand']}]});
   const { LIMITS } = await import('../extension/lib/config.js');
   const delay = LIMITS.aiDelayMs, originalFetch = globalThis.fetch;
   LIMITS.aiDelayMs = 0;
@@ -612,6 +616,8 @@ test('评论生成只按正文外链证据决定带链接，有网址栏也不�
         return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
       };
       assert.equal((await a.onStep('genComment', 1, `generate-${found}`, activeTabUrl)).ok, true);
+      assert.equal(rt.manual.identity.name,'My Brand');
+      assert.equal(rt.manual.identityTarget,'https://target.example');
       assert.equal(rt.manual.comment.includes('<a href='), found);
       assert.equal(rt.manual.comment.includes('https://target.example'), found);
     }
@@ -670,4 +676,17 @@ test('失败、跳过不自动验证；后续成功不清除资源已有审核�
   const row = await idbGet('analysis', ['a', url]);
   assert.equal(row.annotations.verification, 'verified');
   assert.equal(row.annotations.moderation, 'yes');
+});
+
+
+test('发布名字按当前目标页独立选词；无配置时提示设置，不能回退到 AI 随机名字',async()=>{
+  const {idbPut}=await import('../extension/lib/idb.js');
+  const {localDay}=await import('../extension/lib/daily-plan.js');
+  const home='https://identity-brand.example',inner=home+'/solver';
+  await idbPut('projects',{id:home,targetUrl:home});
+  await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[{targetUrl:home,count:10,anchors:['Home Brand']},{targetUrl:inner,count:10,anchors:['Solver Brand']}]});
+  const a=assistant();
+  assert.equal(await a.identityName({projectId:home,targetUrl:home}),'Home Brand');
+  assert.equal(await a.identityName({projectId:home,targetUrl:inner}),'Solver Brand');
+  await assert.rejects(a.identityName({projectId:home,targetUrl:home+'/missing'}),/添加锚文本/);
 });

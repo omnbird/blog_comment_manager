@@ -111,6 +111,13 @@ export class PublishAssistant {
     };
   }
 
+  /** 名字与当前目标页绑定，普通评论和资料页同样从该页词组取名。 */
+  async identityName(cfg) {
+    const name = selectDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl);
+    if (!name) throw new Error('请先在每日发布设置中，为当前目标页添加锚文本，作为发布名字备选');
+    return name;
+  }
+
   async rememberResource(url, tabId) {
     const id = this.taskConfig().projectId;
     const row = id ? await idbGet('projects', id) : null;
@@ -467,7 +474,7 @@ export class PublishAssistant {
           ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), title: d.title || m.title, excerpt: d.excerpt || m.excerpt,
           form, formValidated: true, formKind: candidate.kind, frameId,
           candidateId: candidate.candidateId, documentId: candidate.documentId,
-          ...(valid.profileOnly ? { identity: { ...st.settings.identity, website: cfg.targetUrl } } : {}) };
+          ...(valid.profileOnly ? { identity: { ...st.settings.identity, name: await this.identityName(cfg), website: cfg.targetUrl }, identityTarget: cfg.targetUrl } : {}) };
         rt.uiStatus = { key: 'asstFormDone' };
         addLog('publish', `已定位并验证表单（留链方式：${form.linkMethod}）`, 'info', url);
       } else if (step === 'genComment') {
@@ -478,6 +485,7 @@ export class PublishAssistant {
         const art = (m.summary != null && m.sumTitle != null)
           ? { title: m.sumTitle, summary: m.summary, language: m.artLang || '' }
           : await abortable(this.summarize(url, m.title, m.excerpt, signal), signal);
+        const identityName = await this.identityName(cfg);
         const anchorText = m.commentLinks?.found === true ? selectDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl) : '';
         const comment = await generateComment(
           { url, title: art.title, text: art.summary },
@@ -491,12 +499,12 @@ export class PublishAssistant {
         addLog('ai', comment.includes('<a') ? '评论生成完成（正文内嵌链接）' : '评论生成完成（普通文本）', 'success', url);
         let identity;
         try {
-          identity = await generateIdentity({ title: art.title, text: art.summary, signal });
+          identity = await generateIdentity({ title: art.title, text: art.summary, name: identityName, signal });
           addLog('ai', `身份生成：${identity.name} <${identity.email}>`, 'info', url);
         } catch (e) {
           check();
-          addLog('ai', `身份生成失败，使用设置里的默认身份：${e.message}`, 'warn', url);
-          identity = { name: st.settings.identity.name, email: st.settings.identity.email };
+          addLog('ai', `邮箱生成失败，使用设置邮箱并保留已选名字：${e.message}`, 'warn', url);
+          identity = { name: identityName, email: st.settings.identity.email };
         }
         identity.website = cfg.targetUrl || st.settings.identity.website || ''; // 填网址栏（留链靠它）
         // 评论译文：仅展示给用户看（评论语言跟随文章，用户未必读得懂），不参与填表；
@@ -513,7 +521,7 @@ export class PublishAssistant {
         }
         // 评论/译文/昵称/邮箱全部落进 rt.manual，由助手页从快照渲染（每个字段带复制按钮）
         check();
-        rt.manual = { ...m, sumTitle: art.title, summary: art.summary, artLang: art.language, comment, translation, identity, anchorText };
+        rt.manual = { ...m, sumTitle: art.title, summary: art.summary, artLang: art.language, comment, translation, identity, identityTarget: cfg.targetUrl, anchorText };
         rt.uiStatus = { key: 'asstCommentDone' };
       } else if (step === 'fill') {
         check();
@@ -523,6 +531,10 @@ export class PublishAssistant {
         if (rows.some((r) => r.url === url && r.enabled === false)) throw new Error('该资源已失效，所有项目均已停用');
         // 评论与身份二选一即可填：个人主页类页面只需身份（昵称/邮箱/网址），没有评论框
         if (!m.comment && !m.identity) throw new Error('请先生成评论（或身份），再执行「自动填写表单」');
+        if (m.identityTarget !== cfg.targetUrl) {
+          m.identity = { ...(m.identity || st.settings.identity), name: await this.identityName(cfg), website: cfg.targetUrl };
+          m.identityTarget = cfg.targetUrl; rt.manual = m;
+        }
         if (m.commentLinks?.found === true) validateDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl, commentAnchor(m.comment, cfg.targetUrl));
         await begin('asstFilling');
         // 表单识别失败时用默认选择器兜底；仍填不进去可重试，或从助手页复制评论手动粘贴

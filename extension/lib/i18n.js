@@ -48,7 +48,7 @@ export const MESSAGES = {
   planAnchorsPlaceholder: { zh: '输入锚文本，按回车添加', en: 'Type an anchor and press Enter' },
   planAddAnchor: { zh: '添加', en: 'Add' },
   planRemoveAnchor: { zh: '删除锚文本：{text}', en: 'Remove anchor: {text}' },
-  planAnchorHelp: { zh: '首页和每个内页分别设置自己的备选词。按回车或点添加，可一次粘贴多行；发布时从当前页的备选词中随机选择，允许重复。留空沿用自由选词。裸网址请填写完整地址。仅在允许正文留链时使用锚文本。', en: 'Set separate options for the home page and each inner page. Press Enter or Add, or paste multiple lines. Publishing randomly selects from the current page’s options; repeats are allowed. Leave blank for free anchor choice. Enter full URLs for bare-URL anchors. Anchors are used only when body links are allowed.' },
+  planAnchorHelp: { zh: '首页和每个内页分别设置自己的备选词，发布名字也从当前页的这组词中随机选择。按回车或点添加，可一次粘贴多行；发布时从当前页的备选词中随机选择，允许重复。留空沿用自由选词。裸网址请填写完整地址。仅在允许正文留链时使用锚文本。', en: 'Set separate options for the home page and each inner page. The publishing name is also randomly chosen from the current page’s options. Press Enter or Add, or paste multiple lines. Publishing randomly selects from the current page’s options; repeats are allowed. Leave blank for free anchor choice. Enter full URLs for bare-URL anchors. Anchors are used only when body links are allowed.' },
   planCount: { zh: '发布条数', en: 'Count' },
   removeTarget: { zh: '移除这一行', en: 'Remove row' },
   saveDailyPlan: { zh: '保存当天计划', en: 'Save day plan' },

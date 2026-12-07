@@ -175,16 +175,16 @@ export async function summarizeArticle({ title, text, lang = 'zh', signal }) {
 }
 
 /** 评论身份：根据文章内容生成不起眼的读者昵称与邮箱 */
-export async function generateIdentity({ title, text, signal }) {
+export async function generateIdentity({ title, text, name: fixedName = '', signal }) {
   const system = [
     '为一条博客评论生成一个真实感的读者身份。',
-    'name：普通的英文昵称/人名（不要名人、不要关键词堆砌）。',
+    fixedName ? `name：必须逐字使用已选定的名字 ${JSON.stringify(fixedName)}，不要生成、翻译或改写名字。` : 'name：普通的英文昵称/人名（不要名人、不要关键词堆砌）。',
     'email：与之匹配的邮箱，使用常见免费邮箱域名（gmail.com / outlook.com / yahoo.com 等），用户名部分像真人。',
     '只输出 JSON：{"name":"...","email":"..."}',
   ].join('\n');
   const user = `文章标题: ${title || '(无)'}\n文章摘要:\n${(text || '').slice(0, 800)}`;
   const out = await chatJSON('classify', system, user, { maxTokens: 600, temperature: 0.9, signal });
-  const name = String(out.name || '').trim().slice(0, 40);
+  const name = fixedName || String(out.name || '').trim().slice(0, 40);
   const email = String(out.email || '').trim().slice(0, 60);
   if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('生成的身份不合法');
   return { name, email };
