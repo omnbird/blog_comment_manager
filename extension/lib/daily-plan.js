@@ -28,10 +28,6 @@ export function normalizeDailyTargets(rows, homeUrl) {
       throw new Error('品牌词最低占比必须是 0–100 的整数');
     const all = normalizeAnchors([...anchors, ...brandAnchors]);
     if (brandPercent && !brandAnchors.length) throw new Error('设置品牌词占比时，请填写品牌锚文本');
-    if (all.length && count > all.length * LIMITS.dailyAnchorRepeatLimit)
-      throw new Error('锚文本不足：每个锚文本每天最多使用两次，请增加锚文本或降低条数');
-    if (brandAnchors.length && Math.ceil(count * brandPercent / 100) > brandAnchors.length * LIMITS.dailyAnchorRepeatLimit)
-      throw new Error('品牌锚文本不足，无法满足最低占比');
     return { targetUrl, count, ...(all.length ? { anchors, brandAnchors, brandPercent } : {}) };
   });
   if (!seen.has(home)) throw new Error('请保留项目首页这一行，不发布时可设为 0 条');
@@ -76,7 +72,7 @@ export async function loadDailyProgress(id, at = Date.now()) {
   return dailyProgress(project, plan, await idbGetAll('published'), at);
 }
 
-/** 大小写和多余空白不产生新的每日额度。 */
+/** 归一化锚文本，用于去重与记录实际使用情况。 */
 export function anchorKey(value) { return String(value || '').trim().replace(/\s+/g, ' ').toLowerCase(); }
 export function normalizeAnchors(values = []) {
   if (!Array.isArray(values)) throw new Error('锚文本列表无效');
@@ -94,17 +90,15 @@ export function normalizeAnchors(values = []) {
 }
 
 /** 只在正文允许留链时选词；不把网址栏或资料页伪记成正文锚文本。 */
-export function selectDailyAnchor(progress, targetUrl) {
+export function selectDailyAnchor(progress, targetUrl, random = Math.random) {
   const row = progress?.targets.find((r) => r.targetUrl === projectId(targetUrl));
   const all = normalizeAnchors([...(row?.anchors || []), ...(row?.brandAnchors || [])]);
   if (!all.length) return '';
   const brands = new Set((row.brandAnchors || []).map(anchorKey));
-  const used = (text) => progress.anchorCounts?.[anchorKey(text)] || 0;
-  const available = all.filter((text) => used(text) < LIMITS.dailyAnchorRepeatLimit);
   const needBrand = (row.brandDone || 0) < Math.ceil(((row.anchorDone || 0) + 1) * (row.brandPercent || 0) / 100);
-  const choices = needBrand ? available.filter((text) => brands.has(anchorKey(text))) : available;
-  if (!choices.length) throw new Error('当天可用锚文本已用尽或品牌词占比无法满足，请调整每日发布设置');
-  return choices.sort((a, b) => used(a) - used(b))[0];
+  const choices = needBrand ? all.filter((text) => brands.has(anchorKey(text))) : all;
+  if (!choices.length) throw new Error('品牌词配置无法满足最低占比，请调整每日发布设置');
+  return choices[Math.floor(random() * choices.length)];
 }
 
 /** 校验实际生成/编辑后的正文锚文本，而不是只相信生成时的选词。 */
@@ -114,7 +108,6 @@ export function validateDailyAnchor(progress, targetUrl, text) {
   if (!all.length) return;
   const key = anchorKey(text);
   if (!all.some((a) => anchorKey(a) === key)) throw new Error('正文锚文本不在该目标页的允许列表中，请重新生成评论');
-  if ((progress.anchorCounts?.[key] || 0) >= LIMITS.dailyAnchorRepeatLimit) throw new Error('该锚文本今天已使用两次，请重新生成评论');
   const brand = (row.brandAnchors || []).some((a) => anchorKey(a) === key);
   if ((row.brandDone || 0) + Number(brand) < Math.ceil(((row.anchorDone || 0) + 1) * (row.brandPercent || 0) / 100))
     throw new Error('当前锚文本不满足品牌词最低占比，请重新生成评论');

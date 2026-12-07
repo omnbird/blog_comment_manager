@@ -1240,3 +1240,12 @@ footer .text-button,footer select {
 
 #app-footer { flex-wrap:wrap; }
 #scheduled-list p { overflow-wrap:anywhere; }
+
+.anchor-tags { display:flex; flex-wrap:wrap; gap:6px; list-style:none; padding:0; margin:8px 0; }
+.anchor-tags:empty { display:none; }
+.anchor-tags li { display:flex; align-items:center; min-width:0; max-width:100%; gap:6px; border:1px solid var(--line); border-radius:14px; padding:3px 8px; background:var(--wash); font-size:12px; }
+.anchor-tags span { min-width:0; overflow-wrap:anywhere; }
+.daily-target-row .anchor-tags button { flex:none; grid-column:auto; border:0; background:transparent; color:var(--muted); padding:2px 4px; cursor:pointer; }
+.anchor-add { display:flex; align-items:center; gap:8px; }
+.daily-target-row .anchor-add input { min-width:0; flex:1; margin-top:8px; }
+.daily-target-row .anchor-add button { flex:none; grid-column:auto; margin-top:8px; }

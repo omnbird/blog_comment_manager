@@ -39,7 +39,6 @@ export const DEFAULT_SETTINGS = {
 export const LIMITS = {
   dailyPlanDefaultCount: 10,
   dailyPlanMaxCount: 100,
-  dailyAnchorRepeatLimit: 2, // 同项目同一天，跨目标页共用锚文本上限
   dailyAnchorMaxLength: 200,
   backlinkAlarmMinutes: 5,
   scheduledTasksRefreshMs: 10000,

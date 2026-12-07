@@ -8,7 +8,7 @@ import { missingPublishSteps } from '../lib/workflow.js';
 import { LIMITS } from '../lib/config.js';
 import { projectId } from '../lib/projects.js';
 import { pageUrl, siteQuery } from '../lib/backlink-log.js';
-import { localDay } from '../lib/daily-plan.js';
+import { localDay, normalizeAnchors } from '../lib/daily-plan.js';
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
@@ -516,18 +516,38 @@ async function loadDailyEditor(date = localDay()) {
 function readDailyTargets() {
   return [...$('#daily-targets').querySelectorAll('.daily-target-row')].map((row) => ({
     targetUrl: row.querySelector('[data-target-url]').value.trim(), count: Number(row.querySelector('[data-target-count]').value),
-    anchors: row.querySelector('[data-anchors]').value.split('\n'), brandAnchors: row.querySelector('[data-brand-anchors]').value.split('\n'),
+    anchors: readAnchorPicker(row.querySelector('[data-anchor-kind=anchors]')),
+    brandAnchors: readAnchorPicker(row.querySelector('[data-anchor-kind=brandAnchors]')),
     brandPercent: Number(row.querySelector('[data-brand-percent]').value),
   }));
 }
 function renderDailyTotal() {
-  const total = readDailyTargets().reduce((sum, row) => sum + row.count, 0);
+  const total = [...$('#daily-targets').querySelectorAll('[data-target-count]')].reduce((sum, input) => sum + Number(input.value), 0);
   $('#daily-total').textContent = t('dailyPlanTotal',{total,done:dailyEditor?.done || 0});
 }
+function anchorTags(values) {
+  return values.map((text) => `<li data-anchor-value="${esc(text)}"><span>${esc(text)}</span><button type="button" data-remove-anchor aria-label="${esc(t('planRemoveAnchor',{text}))}">×</button></li>`).join('');
+}
+function anchorPicker(kind, values, index) {
+  const id = `anchor-${index}-${kind}`;
+  return `<div class="anchor-config anchor-picker" data-anchor-kind="${kind}"><label for="${id}">${t(kind === 'anchors' ? 'planAnchors' : 'planBrandAnchors')}</label><ul class="anchor-tags">${anchorTags(values)}</ul><div class="anchor-add"><input id="${id}" data-anchor-input type="text" maxlength="${LIMITS.dailyAnchorMaxLength}" placeholder="${esc(t('planAnchorsPlaceholder'))}"><button type="button" class="text-button" data-add-anchor>${t('planAddAnchor')}</button></div></div>`;
+}
+function readAnchorPicker(group) {
+  return normalizeAnchors([...group.querySelectorAll('[data-anchor-value]')].map((tag) => tag.dataset.anchorValue)
+    .concat(group.querySelector('[data-anchor-input]').value.split(/\r?\n/)));
+}
+function commitAnchorPicker(group, text = group.querySelector('[data-anchor-input]').value) {
+  const input = group.querySelector('[data-anchor-input]');
+  try {
+    const values = normalizeAnchors([...group.querySelectorAll('[data-anchor-value]')].map((tag) => tag.dataset.anchorValue).concat(text.split(/\r?\n/)));
+    group.querySelector('.anchor-tags').innerHTML = anchorTags(values);
+    input.value = ''; input.focus();
+  } catch(e) { toast(e.message,true); input.focus(); }
+}
 function renderDailyEditor() {
-  $('#daily-targets').innerHTML = dailyEditor.targets.map((row) => {
+  $('#daily-targets').innerHTML = dailyEditor.targets.map((row, index) => {
     const home = projectId(row.targetUrl) === selectedProject().id;
-    return `<div class="daily-target-row"><label>${t(home?'homePage':'innerPage')}<input data-target-url type="url" required value="${esc(row.targetUrl)}" ${home?'readonly':''} placeholder="https://example.com/page"></label><label>${t('planCount')}<input data-target-count type="number" required min="0" max="${LIMITS.dailyPlanMaxCount}" step="1" value="${row.count}"></label><label class="anchor-config">${t('planAnchors')}<textarea data-anchors rows="3" placeholder="${esc(t('planAnchorsPlaceholder'))}">${esc((row.anchors || []).join('\n'))}</textarea></label><label class="anchor-config">${t('planBrandAnchors')}<textarea data-brand-anchors rows="2">${esc((row.brandAnchors || []).join('\n'))}</textarea></label><label class="anchor-config">${t('planBrandPercent')}<input data-brand-percent type="number" min="0" max="100" step="1" required value="${row.brandPercent || 0}"></label><p class="scope-hint anchor-config">${t('planAnchorHelp')}</p>${home?'':`<button type="button" class="text-button danger" data-remove-target>${t('removeTarget')}</button>`}</div>`;
+    return `<div class="daily-target-row"><label>${t(home?'homePage':'innerPage')}<input data-target-url type="url" required value="${esc(row.targetUrl)}" ${home?'readonly':''} placeholder="https://example.com/page"></label><label>${t('planCount')}<input data-target-count type="number" required min="0" max="${LIMITS.dailyPlanMaxCount}" step="1" value="${row.count}"></label>${anchorPicker('anchors',row.anchors || [],index)}${anchorPicker('brandAnchors',row.brandAnchors || [],index)}<label class="anchor-config">${t('planBrandPercent')}<input data-brand-percent type="number" min="0" max="100" step="1" required value="${row.brandPercent || 0}"></label><p class="scope-hint anchor-config">${t('planAnchorHelp')}</p>${home?'':`<button type="button" class="text-button danger" data-remove-target>${t('removeTarget')}</button>`}</div>`;
   }).join('');
   renderDailyTotal();
 }
@@ -640,8 +660,27 @@ function bind() {
   $('#daily-date').onchange = () => { void loadDailyEditor($('#daily-date').value); };
   $('#daily-plan-form').onsubmit = saveDailyPlan;
   $('#daily-targets').oninput = renderDailyTotal;
-  $('#daily-targets').onclick = (event) => { const button = event.target.closest('[data-remove-target]'); if (button) { button.closest('.daily-target-row').remove(); renderDailyTotal(); } };
-  $('#add-daily-target').onclick = () => { if (!dailyEditor) return; dailyEditor.targets = [...readDailyTargets(),{targetUrl:'',count:1}]; renderDailyEditor(); $('#daily-targets .daily-target-row:last-child input').focus(); };
+  $('#daily-targets').onclick = (event) => {
+    const add = event.target.closest('[data-add-anchor]'), remove = event.target.closest('[data-remove-anchor]');
+    if (add) { commitAnchorPicker(add.closest('[data-anchor-kind]')); return; }
+    if (remove) { const group=remove.closest('[data-anchor-kind]'); remove.closest('[data-anchor-value]').remove(); group.querySelector('[data-anchor-input]').focus(); return; }
+    const button = event.target.closest('[data-remove-target]');
+    if (button) { button.closest('.daily-target-row').remove(); renderDailyTotal(); }
+  };
+  $('#daily-targets').onkeydown = (event) => {
+    if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229 && event.target.matches('[data-anchor-input]')) {
+      event.preventDefault(); commitAnchorPicker(event.target.closest('[data-anchor-kind]'));
+    }
+  };
+  $('#daily-targets').onpaste = (event) => {
+    if (!event.target.matches('[data-anchor-input]')) return;
+    const text = event.clipboardData.getData('text/plain');
+    if (!/[\r\n]/.test(text)) return;
+    event.preventDefault();
+    const input=event.target;
+    commitAnchorPicker(input.closest('[data-anchor-kind]'),input.value.slice(0,input.selectionStart)+text+input.value.slice(input.selectionEnd));
+  };
+  $('#add-daily-target').onclick = () => { if (!dailyEditor) return; try { dailyEditor.targets = [...readDailyTargets(),{targetUrl:'',count:1}]; renderDailyEditor(); $('#daily-targets .daily-target-row:last-child input').focus(); } catch(e) { toast(e.message,true); } };
   $('#start-batch').onclick=startBatch;
   $('#stop-batch').onclick=async()=>{localBatchId='';try{await rpc({type:'pub:stopBatch'});render();}catch(e){toast(e.message,true);}};
   $('#dock-stop-batch').onclick=()=>$('#stop-batch').click();
