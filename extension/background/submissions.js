@@ -1,3 +1,4 @@
+import { bodyLinkEnabled } from '../lib/workflow.js';
 /** 提交接续：显式批次授权、持久提交锁、跨导航只读探测。未知结果绝不重投。 */
 import { getState, save, addLog } from '../lib/storage.js';
 import { idbGet, idbGetAll, idbPut, idbUpdate } from '../lib/idb.js';
@@ -89,7 +90,7 @@ export class Submissions {
       const anchorProgress = await loadDailyProgress(cfg.projectId || cfg.targetUrl);
       const anchorTarget = anchorProgress?.targets.find((r) => r.targetUrl === cfg.targetUrl);
       const configuredAnchor = !!anchorTarget?.anchors?.length;
-      if (rt.manual.commentLinks?.found === true)
+      if (bodyLinkEnabled(rt.manual))
         validateDailyAnchor(anchorProgress, cfg.targetUrl, anchorText);
       const before = await readFrames(tab.id, cfg.targetUrl, rt.manual.comment || '');
       if (this.disposed || !canSubmit(st.publishBatch, cfg.targetUrl, cfg.projectId || cfg.targetUrl) || st.publishBatch.id !== batch.id || st.publishRuntime !== rt) throw new Error('本轮或页面已改变，未监听或点击提交');
@@ -102,7 +103,7 @@ export class Submissions {
         baselineOtherFrames: before.frames.filter((f)=>f.frameId !== (rt.manual.frameId || 0)).reduce((n,f)=>n+f.result.matches.length,0),
         baselineMatches: before.frames.reduce((n,f) => n + f.result.matches.length, 0) };
       await idbPut('publishAttempts', attempt);
-      const watch = await this.publish.frameCall(tab.id, attempt.frameId, 'watchSubmission', { id: attempt.id, expectedAnchor: configuredAnchor && rt.manual.commentLinks?.found === true ? anchorText : '', targetUrl: cfg.targetUrl, checker:checkerConfig(cfg.targetUrl,rt.manual.comment || '') }, attempt.documentId);
+      const watch = await this.publish.frameCall(tab.id, attempt.frameId, 'watchSubmission', { id: attempt.id, expectedAnchor: configuredAnchor && bodyLinkEnabled(rt.manual) ? anchorText : '', targetUrl: cfg.targetUrl, checker:checkerConfig(cfg.targetUrl,rt.manual.comment || '') }, attempt.documentId);
       if (!watch?.ok) throw new Error(watch?.error || '无法监听本条提交');
       if (batch.mode === 'auto') {
         const current = await this.publish.activeTab();

@@ -37,6 +37,8 @@ export const MESSAGES = {
   scheduledStage_retry: { zh: '异常重试', en: 'Retry after error' },
   scheduledStage_manual: { zh: '人工请求回查', en: 'Manually requested check' },
   scheduledStage_complete: { zh: '定时回查', en: 'Scheduled check' },
+  bodyLinkToggle: { zh:'在评论正文中加入推广链接', en:'Include the target link in the comment body' },
+  bodyLinkChanged: { zh:'正文链接设置已修改，请重新生成并填表', en:'Body-link setting changed. Generate and fill again.' },
   dailyPlanTitle: { zh: '每日发布设置', en: 'Daily publishing plan' },
   dailyPlanHelp: { zh: '按日期设置首页和内页的发布条数。未设置的日期默认给首页发 10 条，已提交数量始终保留。', en: 'Set counts for your home page and inner pages by date. Unconfigured dates default to 10 home-page submissions. Existing submissions are retained.' },
   backToWorkspace: { zh: '返回工作台', en: 'Back to workspace' },

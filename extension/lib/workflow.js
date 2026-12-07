@@ -30,3 +30,8 @@ export function homeNextAction(snapshot) {
   if (!snapshot?.settings?.hasKey) return 'key';
   return 'publish';
 }
+
+/** 正文链接必须同时具备已加载评论证据与本条用户许可。 */
+export function bodyLinkEnabled(manual = {}) {
+  return manual.formKind !== 'profile' && manual.commentLinks?.found === true && manual.includeBodyLink !== false;
+}

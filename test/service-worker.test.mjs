@@ -231,7 +231,7 @@ test('getSnapshot：publish 携带助手页所需的扩展字段（refDomain/uiS
   assert.deepEqual(p.manual, {
     sumTitle: '标题', summary: '摘要', artLang: '中文',
     comment: '评论内容', translation: '译文',
-    formDetected: false, formKind: '', commentPolicy: '', name: 'Nick', email: 'nick@x.com',
+    formDetected: false, formKind: '', commentPolicy: '', bodyLinkAvailable:false, includeBodyLink:false, name: 'Nick', email: 'nick@x.com',
   });
   assert.equal(typeof res.snapshot.settings.aiTimeoutMs, 'number'); // 助手页步骤按钮看门狗用
   // publishRuntime 为 null 时 publish 为 null（现有行为）
@@ -622,4 +622,27 @@ test('定时任务入口读取真实 Chrome alarm 和持久排期，展示全项
     result=await sendMsg({type:'scheduledTasks:get'});assert.equal(result.scheduler.registered,null);
     assert.equal(created,0);
   } finally {chrome.alarms.get=get;chrome.alarms.create=create;}
+});
+
+
+test('正文链接开关要求页面匹配与评论证据，清除旧草稿并阻止修改正在提交的内容',async()=>{
+  const {idbClear,idbPut}=await import('../extension/lib/idb.js');
+  await idbClear('publishAttempts');
+  const st=getState(),home='https://body-toggle.example',url='https://body-blog.example/post';
+  st.assistantTask={projectId:home,targetUrl:home};
+  const rt={tabId:25,resourceUrl:url,stage:'awaiting_review',manual:{formKind:'blog_comment',commentLinks:{found:false},comment:'old',translation:'旧译文'}};
+  st.publishRuntime=rt;
+  const message={type:'pub:setBodyLink',enabled:true,expectedTabId:25,resourceUrl:url,targetUrl:home};
+  assert.equal((await sendMsg(message)).ok,false);
+  rt.manual.commentLinks.found=true;
+  assert.equal((await sendMsg({...message,expectedTabId:26})).ok,false);
+  let result=await sendMsg({...message,enabled:false});
+  assert.equal(result.ok,true);assert.equal(rt.manual.includeBodyLink,false);assert.equal(rt.manual.comment,null);
+  assert.equal(result.snapshot.publish.manual.bodyLinkAvailable,true);assert.equal(result.snapshot.publish.manual.includeBodyLink,false);
+  assert.equal(rt.stage,'awaiting_steps');
+  result=await sendMsg(message);assert.equal(result.ok,true);assert.equal(rt.manual.includeBodyLink,true);
+  await idbPut('publishAttempts',{url,targetUrl:home,state:'submitting'});
+  assert.equal((await sendMsg({...message,enabled:false})).ok,false);
+  assert.equal(rt.manual.includeBodyLink,true);
+  await idbClear('publishAttempts');st.publishRuntime=null;
 });

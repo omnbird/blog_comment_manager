@@ -185,6 +185,9 @@ function renderWorkspace() {
   $('#prepare').textContent = s.manual?.comment ? t('regenerateAndFill') : t('draftAndFill');
   const locked = submitting() || currentAttempt()?.state === 'confirmed';
   $('#prepare').disabled = s.busy || transitionBusy || locked;
+  $('#body-link-option').hidden = !s.manual?.bodyLinkAvailable;
+  $('#body-link-enabled').checked = !!s.manual?.includeBodyLink;
+  $('#body-link-enabled').disabled = s.busy || transitionBusy || locked;
   $('#cancel-prepare').hidden = !s.busy;
   $('#comment-editor').contentEditable = String(!s.busy && !transitionBusy && !locked);
   $('#copy-comment').disabled = !getCommentEditor();
@@ -653,6 +656,16 @@ async function refreshActiveTab() {
   [activeTab]=await chrome.tabs.query({active:true,currentWindow:true}).catch(()=>[]);
 }
 function bind() {
+  $('#body-link-enabled').onchange = async () => {
+    const s=session; if (!s) return;
+    const enabled=$('#body-link-enabled').checked;
+    $('#body-link-enabled').disabled=true;
+    try {
+      await rpc({type:'pub:setBodyLink',enabled,expectedTabId:s.tabId,resourceUrl:s.pageUrl,targetUrl:s.targetUrl});
+      if (session===s) { localBatchId='';s.dirty=false;s.lastComment='';setCommentEditor('');s.status=t('bodyLinkChanged');renderWorkspace(); }
+    } catch(e) { toast(e.message,true);renderWorkspace(); }
+  };
+
   $('#daily-plan-button').onclick = openDailySettings;
   $('#daily-back').onclick = () => { navigate('workspace'); void loadQueue().catch((e) => toast(e.message,true)); };
   $('#daily-date').onchange = () => { void loadDailyEditor($('#daily-date').value); };

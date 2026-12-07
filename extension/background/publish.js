@@ -1,3 +1,4 @@
+import { bodyLinkEnabled } from '../lib/workflow.js';
 /**
  * 发布助手：侧栏显式调度当前资源，按每日计划选目标页面，不运行后台发布循环。
  * 项目身份为 assistantTask.projectId，本条实际推广地址为 targetUrl；旧任务仍兼容。
@@ -430,7 +431,7 @@ export class PublishAssistant {
         check();
         const commentLinks = await this.saveCommentLinkEvidence(rt.sourceUrl || url, data.commentLinks);
         check();
-        const commentPolicy = commentLinks.found ? 'linked' : 'plain';
+        const commentPolicy = bodyLinkEnabled({ ...m, commentLinks }) ? 'linked' : 'plain';
         rt.manual = { ...m, commentLinks, commentPolicy,
           ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), title: data.title || m.title, excerpt: data.excerpt || '', form: null,
           formValidated: false, formKind: candidate.kind, frameId: candidate.frameId,
@@ -468,8 +469,9 @@ export class PublishAssistant {
         }
         const commentLinks = await this.saveCommentLinkEvidence(rt.sourceUrl || url, d.commentLinks);
         check();
-        form.linkMethod = candidate.kind === 'profile' ? 'website_field' : commentLinks.found ? 'comment_body' : valid.hasWebsite ? 'website_field' : 'plain_text';
-        const commentPolicy = commentLinks.found ? 'linked' : 'plain';
+        const linked = bodyLinkEnabled({ ...m, commentLinks, formKind: candidate.kind });
+        form.linkMethod = candidate.kind === 'profile' ? 'website_field' : linked ? 'comment_body' : valid.hasWebsite ? 'website_field' : 'plain_text';
+        const commentPolicy = linked ? 'linked' : 'plain';
         rt.manual = { ...m, commentLinks, commentPolicy,
           ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), title: d.title || m.title, excerpt: d.excerpt || m.excerpt,
           form, formValidated: true, formKind: candidate.kind, frameId,
@@ -486,14 +488,14 @@ export class PublishAssistant {
           ? { title: m.sumTitle, summary: m.summary, language: m.artLang || '' }
           : await abortable(this.summarize(url, m.title, m.excerpt, signal), signal);
         const identityName = await this.identityName(cfg);
-        const anchorText = m.commentLinks?.found === true ? selectDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl) : '';
+        const anchorText = bodyLinkEnabled(m) ? selectDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl) : '';
         const comment = await generateComment(
           { url, title: art.title, text: art.summary },
           {
             targetUrl: cfg.targetUrl,
             anchorText, siteIntro: cfg.siteIntro,
             mainKeyword: cfg.mainKeyword,
-            articleLang: art.language, linkMethod: m.commentLinks?.found === true ? 'comment_body' : 'plain_text', signal,
+            articleLang: art.language, linkMethod: bodyLinkEnabled(m) ? 'comment_body' : 'plain_text', signal,
           },
         );
         addLog('ai', comment.includes('<a') ? '评论生成完成（正文内嵌链接）' : '评论生成完成（普通文本）', 'success', url);
@@ -535,7 +537,7 @@ export class PublishAssistant {
           m.identity = { ...(m.identity || st.settings.identity), name: await this.identityName(cfg), website: cfg.targetUrl };
           m.identityTarget = cfg.targetUrl; rt.manual = m;
         }
-        if (m.commentLinks?.found === true) validateDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl, commentAnchor(m.comment, cfg.targetUrl));
+        if (bodyLinkEnabled(m)) validateDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl, commentAnchor(m.comment, cfg.targetUrl));
         await begin('asstFilling');
         // 表单识别失败时用默认选择器兜底；仍填不进去可重试，或从助手页复制评论手动粘贴
         if (m.formKind === 'profile' && (!m.form || !m.form.url)) throw new Error('资料页未识别到可编辑的网址字段，不能自动填表');

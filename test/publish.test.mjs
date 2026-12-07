@@ -601,10 +601,10 @@ test('评论生成只按正文外链证据决定带链接，有网址栏也不�
   const delay = LIMITS.aiDelayMs, originalFetch = globalThis.fetch;
   LIMITS.aiDelayMs = 0;
   try {
-    for (const found of [true, false]) {
+    for (const [found,includeBodyLink] of [[true,true],[false,true],[true,false]]) {
       const rt = { tabId: 1, resourceUrl: activeTabUrl, manual: {
         formValidated: true, formKind: 'blog_comment', form: { linkMethod: 'website_field' },
-        sumTitle: '缓存标题', summary: '缓存摘要', artLang: '中文', commentLinks: { found },
+        sumTitle: '缓存标题', summary: '缓存摘要', artLang: '中文', commentLinks: { found }, includeBodyLink,
       } };
       st.publishRuntime = rt;
       const a = assistant();
@@ -618,8 +618,8 @@ test('评论生成只按正文外链证据决定带链接，有网址栏也不�
       assert.equal((await a.onStep('genComment', 1, `generate-${found}`, activeTabUrl)).ok, true);
       assert.equal(rt.manual.identity.name,'My Brand');
       assert.equal(rt.manual.identityTarget,'https://target.example');
-      assert.equal(rt.manual.comment.includes('<a href='), found);
-      assert.equal(rt.manual.comment.includes('https://target.example'), found);
+      assert.equal(rt.manual.comment.includes('<a href='), found && includeBodyLink);
+      assert.equal(rt.manual.comment.includes('https://target.example'), found && includeBodyLink);
     }
   } finally { LIMITS.aiDelayMs = delay; globalThis.fetch = originalFetch; }
 });

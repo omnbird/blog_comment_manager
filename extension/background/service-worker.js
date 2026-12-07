@@ -1,3 +1,4 @@
+import { bodyLinkEnabled } from '../lib/workflow.js';
 /**
  * MV3 Service Worker：消息路由 + 状态快照广播 + 保活与断点续跑。
  */
@@ -173,6 +174,8 @@ async function snapshot() {
               comment: m.comment || '', translation: m.translation || '',
               formDetected: !!m.form, formKind: m.formKind || '',
               commentPolicy: m.commentPolicy || '',
+              bodyLinkAvailable: m.formKind !== 'profile' && m.commentLinks?.found === true,
+              includeBodyLink: bodyLinkEnabled(m),
               name: id.name || '', email: id.email || '',
             };
           })(),
@@ -847,6 +850,26 @@ async function handleMessage(msg, sender) {
       if (!tab || tab.id !== msg.expectedTabId) return { ok: false, error: '当前标签页已切换' };
       const page = await publish.pageState(tab.id);
       return { ok: true, ...page, ready: isPublishPageReady(page, msg) };
+    }
+
+    case 'pub:setBodyLink': {
+      const rt = getState().publishRuntime;
+      if (!rt || rt.tabId !== msg.expectedTabId || rt.resourceUrl !== msg.resourceUrl
+        || projectId(msg.targetUrl) !== projectId(taskTargetUrl())) return { ok:false, error:'项目或页面已改变' };
+      if (typeof msg.enabled !== 'boolean' || rt.manual?.formKind === 'profile' || rt.manual?.commentLinks?.found !== true)
+        return { ok:false, error:'未发现其他评论的正文外链，不能启用正文链接' };
+      if ((await idbGetAll('publishAttempts')).some((a) => a.state === 'submitting'))
+        return { ok:false, error:'当前已提交，请先确认结果，不能更改正文链接策略' };
+      await submissions.stop('正文链接设置已修改，请重新生成并填表');
+      if ((await idbGetAll('publishAttempts')).some((a) => a.state === 'submitting'))
+        return {ok:false,error:'本条已经提交，请先确认结果'};
+      await publish.cancelOperation();
+      if (getState().publishRuntime !== rt) return {ok:false,error:'页面已改变'};
+      rt.manual = { ...rt.manual, includeBodyLink:msg.enabled, commentPolicy:msg.enabled?'linked':'plain',
+        comment:null, translation:'', anchorText:'' };
+      rt.stage = 'awaiting_steps'; rt.uiStatus = {key:'bodyLinkChanged'};
+      await save('publishRuntime'); await broadcast();
+      return {ok:true,snapshot:await snapshot()};
     }
 
     case 'pub:updateComment': {
