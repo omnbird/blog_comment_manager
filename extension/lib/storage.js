@@ -143,7 +143,7 @@ export async function clearAll() {
   state.backlinkWorker = null;
   state.logs = [];
   // 等待清空所有表后才回包，否则快照仍能读到旧记录、后台残留任务也可能再次写回
-  await Promise.all(['backlinks', 'analysis', 'published', 'templates', 'seeds', 'projects', 'projectSkips', 'publishAttempts'].map((s) => idbClear(s)));
+  await Promise.all(['backlinks', 'analysis', 'published', 'templates', 'seeds', 'projects', 'projectSkips', 'publishAttempts', 'dailyPlans'].map((s) => idbClear(s)));
 }
 
 // ---------- 日志 ----------

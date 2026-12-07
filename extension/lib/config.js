@@ -37,6 +37,10 @@ export const DEFAULT_SETTINGS = {
 };
 
 export const LIMITS = {
+  dailyPlanDefaultCount: 10,
+  dailyPlanMaxCount: 100,
+  backlinkFirstMs: 24 * 60 * 60 * 1000,
+  backlinkHistoryLimit: 20,
   submissionTimeoutMs: 45000,
   submissionPollMs: 1000,
   submissionQuietMs: 3000,
@@ -158,6 +162,8 @@ export const SUBMIT_HINTS = {
 
 /** 回查仅读取已加载 DOM；这些选择器不参与填写或提交。 */
 export const BACKLINK_SELECTORS = {
+  unavailable: 'input[type="password"], #challenge-running, #challenge-form, #cf-challenge-running, .g-recaptcha, .h-captcha, iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"]',
+  unavailableHints: ['verify you are human', 'checking your browser', 'access denied', '403 forbidden', 'service unavailable', 'verify that you are human', '请完成安全验证', '访问被拒绝'],
   exclude: 'form, [contenteditable], [role="textbox"], template',
   messages: '[role="alert"], .notice, .message, .error, .warning, [class*="error"], [class*="notice"], [class*="message"], [id*="error"], [id*="message"], .comment-awaiting-moderation',
   commentFrames: '#comments iframe, #disqus_thread iframe, iframe[src*="disqus"], iframe[src*="intensedebate"], iframe[src*="comment"], iframe[src*="facebook.com/plugins/comments"]',

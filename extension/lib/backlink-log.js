@@ -29,15 +29,32 @@ export function relType(rels) {
 }
 export function newBacklinkCheck(at = Date.now()) {
   return { publishedAt: at, status: 'pending', relType: '', pageIndexable: 'unknown', checkedAt: 0,
-    retryCount: 0, nextCheckAt: at, weekChecked: false, error: '' };
+    scheduleVersion: 2, firstChecked: false, everVisible: false, history: [],
+    retryCount: 0, nextCheckAt: at + LIMITS.backlinkFirstMs, weekChecked: false, error: '' };
 }
 export function nextBacklinkCheck(check, now, automatic = false) {
+  const firstAt = check.publishedAt + LIMITS.backlinkFirstMs;
   const weekAt = check.publishedAt + LIMITS.backlinkWeekMs;
   const weekChecked = check.weekChecked || now >= weekAt;
-  const retryCount = (check.retryCount || 0) + (automatic && check.checkedAt && now < weekAt ? 1 : 0);
-  const retryAt = !weekChecked && check.status === 'hidden' && retryCount < LIMITS.backlinkRetryLimit ? now + LIMITS.backlinkRetryMs : 0;
-  const nextCheckAt = [retryAt, weekChecked ? 0 : weekAt].filter(Boolean).sort((a,b) => a-b)[0] || 0;
-  return { retryCount, weekChecked, nextCheckAt };
+  const firstChecked = !!check.firstChecked || weekChecked || check.checkedAt >= firstAt || now >= firstAt;
+  const nextCheckAt = [firstChecked ? 0 : firstAt, weekChecked ? 0 : weekAt].filter(Boolean).sort((a,b) => a-b)[0] || 0;
+  return { scheduleVersion: 2, retryCount: check.retryCount || 0, firstChecked, weekChecked, nextCheckAt };
+}
+export function backlinkResult(check = {}) {
+  if (check.error) return 'unknown';
+  if (check.status === 'visible') return 'live';
+  if (check.status !== 'hidden') return 'pending';
+  if (!check.weekChecked) return 'not_found';
+  return check.everVisible || check.lastVisibleAt ? 'removed' : 'ineffective';
+}
+export function applyBacklinkEvidence(previous, evidence, now, automatic = false) {
+  const check = { ...previous, ...evidence, ...nextBacklinkCheck(previous, now, automatic),
+    checkedAt: now, lastAttemptAt: now, manualRequested: false, error: '',
+    everVisible: !!previous.everVisible || previous.status === 'visible' || evidence.status === 'visible',
+    lastVisibleAt: evidence.status === 'visible' ? now : previous.lastVisibleAt || (previous.status === 'visible' ? previous.checkedAt : 0) };
+  check.history = [...(previous.history || []), { checkedAt: now, method: 'tab', result: backlinkResult(check),
+    relType: check.relType, pageIndexable: check.pageIndexable }].slice(-LIMITS.backlinkHistoryLimit);
+  return check;
 }
 export function backlinkRow(record) {
   const c = record.backlinkCheck || {};
@@ -59,8 +76,9 @@ export function backlinkCsv(records) {
 }
 export function siteQuery(url) { const u = new URL(url); return 'https://www.google.com/search?q=' + encodeURIComponent('site:' + u.hostname + u.pathname); }
 
-export function canSubmit(batch, targetUrl) {
-  return !!batch?.active && batch.targetUrl === targetUrl && batch.completed < batch.limit;
+export function canSubmit(batch, targetUrl, ownerId = targetUrl) {
+  return !!batch?.active && (batch.projectId ? batch.projectId === ownerId && batch.targetUrls.includes(targetUrl) : batch.targetUrl === targetUrl)
+    && batch.completed < batch.limit;
 }
 export function countSubmission(batch, attempt) {
   if (!batch || batch.id !== attempt.batchId || (batch.counted || []).includes(attempt.id)) return batch;

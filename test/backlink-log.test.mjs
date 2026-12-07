@@ -2,7 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { pageUrl, backlinkDomain, localMinute, relType, newBacklinkCheck, nextBacklinkCheck,
-  backlinkRow, backlinkStats, backlinkCsv, BACKLINK_COLUMNS, siteQuery, canSubmit, countSubmission, sameBacklinkPage } from '../extension/lib/backlink-log.js';
+  backlinkRow, backlinkStats, backlinkCsv, BACKLINK_COLUMNS, siteQuery, canSubmit, countSubmission, sameBacklinkPage,
+  applyBacklinkEvidence, backlinkResult } from '../extension/lib/backlink-log.js';
 import { mergeFrameCheck, ownsCheckTab } from '../extension/background/backlink-checks.js';
 import { receiptResult } from '../extension/background/submissions.js';
 import { LIMITS } from '../extension/lib/config.js';
@@ -31,19 +32,27 @@ test('回查允许同页规范跳转，路径大小写、查询参数、端口�
   for(const other of ['https://a.com/post','https://a.com/Post?q=1','https://a.com:8443/Post','https://a.com/Other'])
     assert.equal(sameBacklinkPage('https://a.com/Post',other),false);
 });
-test('hidden 十二小时重查三次后仍安排第七天，visible 也安排第七天', () => {
+test('首次24小时和第7天检查；早期人工检查不消耗两次定时检查，晚启动直接补扫', () => {
   const at=1_800_000_000_000, week=at+LIMITS.backlinkWeekMs;
-  let c={...newBacklinkCheck(at),status:'hidden'};
-  let now=at;
-  for (let index=0;index<=3;index++) {
-    const schedule=nextBacklinkCheck(c,now,true);
-    assert.equal(schedule.retryCount,index);
-    assert.equal(schedule.nextCheckAt,index<3?now+LIMITS.backlinkRetryMs:week);
-    c={...c,...schedule,checkedAt:now};now+=LIMITS.backlinkRetryMs;
-  }
-  assert.equal(nextBacklinkCheck({...c,status:'visible'},now).nextCheckAt,week);
+  const c=newBacklinkCheck(at);
+  assert.equal(c.nextCheckAt,at+LIMITS.backlinkFirstMs);
+  assert.equal(nextBacklinkCheck(c,at+100,false).nextCheckAt,at+LIMITS.backlinkFirstMs);
+  assert.equal(nextBacklinkCheck(c,at+LIMITS.backlinkFirstMs,true).nextCheckAt,week);
   assert.equal(nextBacklinkCheck(c,week,true).nextCheckAt,0);
   assert.equal(nextBacklinkCheck(c,week,true).weekChecked,true);
+  assert.equal(nextBacklinkCheck(c,week+86400000,true).nextCheckAt,0);
+});
+test('24小时未发现不判失败，第7天区分从未出现和曾经出现，属性不决定存活', () => {
+  const at=1_800_000_000_000, first=at+LIMITS.backlinkFirstMs, week=at+LIMITS.backlinkWeekMs;
+  const hidden=applyBacklinkEvidence(newBacklinkCheck(at),{status:'hidden'},first,true);
+  assert.equal(backlinkResult(hidden),'not_found');
+  assert.equal(backlinkResult(applyBacklinkEvidence(hidden,{status:'hidden'},week,true)),'ineffective');
+  const visible=applyBacklinkEvidence(newBacklinkCheck(at),{status:'visible',relType:'nofollow'},first,true);
+  assert.equal(backlinkResult(visible),'live');
+  const removed=applyBacklinkEvidence(visible,{status:'hidden'},week,true);
+  assert.equal(backlinkResult(removed),'removed'); assert.equal(removed.history.length,2);
+  assert.equal(backlinkResult({...removed,error:'403'}),'unknown');
+  assert.equal(backlinkResult(applyBacklinkEvidence(hidden,{status:'visible'},week,true)),'live');
 });
 test('手动重查不消耗自动重试配额，成功检查不修改发布时间或备注', () => {
   const c={...newBacklinkCheck(100),checkedAt:200,status:'hidden',retryCount:1};
@@ -75,6 +84,8 @@ test('跨框架汇总链接，主框架 noindex 独立于评论 iframe', () => {
   assert.throws(()=>mergeFrameCheck({frames:[top],top}),/框架/);
   child.result.url='https://comments.example/redirected';child.result.links=[];
   assert.equal(mergeFrameCheck({frames:[top,child],top}).status,'hidden');
+  top.result.unavailable=true;
+  assert.throws(()=>mergeFrameCheck({frames:[top,child],top}),/无法确认/);
 });
 test('提交只认新增评论或新增结果提示，刷新和已有链接不是成功证据', () => {
   const a={baselineMessages:['comment posted'],baselineMatches:1};

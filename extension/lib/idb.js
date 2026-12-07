@@ -1,6 +1,6 @@
 /**
  * IndexedDB 轻量封装：持久存储（Service Worker 中可用）。
- * 库 bcm-idb（v7）；stores：
+ * 库 bcm-idb（v8）；stores：
  *  - backlinks：已发现外链，主键 [targetDomain, url]（按域名归档、同域 url 去重、覆盖写）
  *  - analysis ：分析结论 + 可用资源（含 enabled 启停标记），主键 [targetDomain, url]
  *  - published：已发过的外链 {url, targetUrl, targetDomain, taskName, publishedAt}（publishedAt 为本地日期时间字符串，targetDomain 为同行网站域名），主键 [url, targetUrl]
@@ -11,9 +11,10 @@
  * v1 → v2：resources 表废弃（可用资源复用 analysis 表），其中已发布记录迁入 published 后删表
  * v2 → v3：新增 templates 表；v3 → v4：新增 seeds 表；v4 → v5：新增 projects 表；v5 → v6：新增 projectSkips，不改旧表
  * v6 → v7：新增 publishAttempts；回查信息放 published.backlinkCheck，不改旧记录。
+ * v7 → v8：新增 dailyPlans（主键 [projectId,date]），旧项目、发布及资源记录均保留。
  */
 const DB_NAME = 'bcm-idb';
-const DB_VERSION = 7;
+const DB_VERSION = 8;
 const STORE_META = [
   ['backlinks', ['targetDomain', 'url']],
   ['analysis', ['targetDomain', 'url']],
@@ -23,6 +24,7 @@ const STORE_META = [
   ['projects', 'id'],
   ['projectSkips', ['targetUrl', 'url']],
   ['publishAttempts', ['url', 'targetUrl']], // 持久提交锁：结果不明时禁止自动重投
+  ['dailyPlans', ['projectId', 'date']], // 每日目标地址和条数；历史仍保存在 published
 ];
 let dbPromise = null;
 

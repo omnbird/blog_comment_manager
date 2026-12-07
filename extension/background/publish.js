@@ -1,31 +1,19 @@
 /**
- * 助手发布控制器（无后台任务队列）：
- * 发布流程全部由侧边栏「助手」标签页驱动，操作对象 = 浏览器当前激活的标签页，
- * 任务配置（目标地址/网站介绍/主关键词）= 助手页顶部「当前任务」（state.assistantTask，
- * 可从 IndexedDB templates 表选模板填充）。
- *   步骤：获取标题与摘要 / AI 识别表单 / AI 生成评论 互不依赖、可任意顺序、可反复触发
- *   （同一步骤的并发触发由 stepBusy 去重）；「自动填写表单」需评论已生成，
- *   填表成功后进入 awaiting_review 等人工 Submit / Skip（此阶段步骤仍可重跑并覆盖重填）。
- *   Submit 成功写 published 表（按 [url, targetUrl] 防重复；不要求页面在资源库中，
- *   同行域名取面板「定位同行网站」输入框的值，空则回落会话 refDomain）——但先要探测提交结果：
- *   确认成功(ok)/需审核(pending) 才计为已发布并记入 published.status，失败(failed)/无法判定(unknown)
- *   不写 published、保留表单让人工确认（避免把审核/失败当成功）；页面不在资源库时
- *   还会补录进 analysis 表当资源（ready，按同行域名归档），并把这次发布记进
- *   chrome.storage.local 的 lastPublish（url/目标地址/任务名/时间/状态）；助手页底部「备注」
- *   随时给上次发布打标记（如「有审核」「失败」），不要求当前标签页还停在该资源页；
- *   Skip 仅清理页面标记；「标记为无效资源」停用 analysis 记录；
- *   「标注为已发过」不经提交流程，直接往 published 表补一条记录（已有同主键记录则拒绝）。
- *   「换一个」：把当前激活标签页导航到资源库中未发布过的下一条资源（ready 优先于 captcha）。
- *   助手页所需数据（状态文案/摘要/评论/译文/昵称/邮箱）全部落在 publishRuntime
- *   （rt.uiStatus / rt.manual），经快照广播给面板渲染；页面脚本只做无 UI 操作。
- *   绑定页面时的页面检测（验证码/登录/表单）是纯规则判定，不经 AI；
- *   检测到验证码只提示不阻断（人工可在页面里完成验证后继续执行步骤）。
+ * 发布助手：侧栏显式调度当前资源，按每日计划选目标页面，不运行后台发布循环。
+ * 项目身份为 assistantTask.projectId，本条实际推广地址为 targetUrl；旧任务仍兼容。
+ * 准备先检查、识别同一候选表单，再总结、生成并填表；取消贯穿页面操作与 AI 请求。
+ * 人工点“已提交”只记录提交事实，不要求评论出现，也不自动验证共享资源。
+ * published 继续按 [资源 URL,实际目标 URL] 防重，并保存项目身份、提交时间及回查信息。
+ * 旧成功/待审核入口保留兼容；自动提交锁和只读探测由 Submissions 管理。
+ * 资源候选按当天各目标剩余数量分配，同批资源去重；已跳过的资源按项目排除。
  */
 import { getState, addLog } from '../lib/storage.js';
 import { PUBLISH_SELECTORS, SUBMIT_HINTS, LIMITS } from '../lib/config.js';
 import { idbGet, idbPut, idbPutAll, idbGetAll, idbUpdate } from '../lib/idb.js';
 import { fmtDateTime, samePageUrl, classifySubmitResult, sleep, waitTabComplete, abortable, resourceAnnotationMap } from '../lib/util.js';
-import { projectId } from '../lib/projects.js';
+import { projectId, belongsToProject } from '../lib/projects.js';
+import { loadDailyProgress } from '../lib/daily-plan.js';
+import { newBacklinkCheck, pageUrl } from '../lib/backlink-log.js';
 import { detectForm, generateComment, generateIdentity, summarizeArticle, translateComment } from '../lib/openrouter.js';
 
 /** AI 表单识别失败时的兜底选择器（WordPress 默认评论表单） */
@@ -51,12 +39,12 @@ function langMatches(artLang, target) {
 /** 对当前目标网址筛未发布资源，供「换一个」与批量准备共用（纯函数，按 URL 去重）。 */
 export function selectPublishCandidates(analysis, published, targetUrl) {
   if (!projectId(targetUrl)) return [];
-  const done = new Set((published || []).filter((r) => r && projectId(r.targetUrl) === projectId(targetUrl)).map((r) => r.url));
+  const done = new Set((published || []).filter((r) => r && projectId(r.targetUrl) === projectId(targetUrl)).map((r) => pageUrl(r.url)));
   const disabled = new Set((analysis || []).filter((r) => r && r.enabled === false).map((r) => r.url));
   const seen = new Set();
   return [...(analysis || [])]
     .filter((r) => r && r.url && (r.status === 'ready' || r.status === 'captcha')
-      && !disabled.has(r.url) && !done.has(r.url))
+      && !disabled.has(r.url) && !done.has(pageUrl(r.url)))
     .sort((a, b) => ((a.status === 'ready' ? 0 : 1) - (b.status === 'ready' ? 0 : 1))
       || ((b.checkedAt || 0) - (a.checkedAt || 0)))
     .filter((r) => !seen.has(r.url) && seen.add(r.url));
@@ -116,6 +104,7 @@ export class PublishAssistant {
     const t = st.assistantTask || {};
     return {
       name: t.name || '',
+      projectId: projectId(t.projectId || t.targetUrl || st.settings.identity.website),
       targetUrl: projectId(t.targetUrl || st.settings.identity.website) || t.targetUrl || st.settings.identity.website || '',
       siteIntro: t.siteIntro || '',
       mainKeyword: t.mainKeyword || '',
@@ -123,7 +112,7 @@ export class PublishAssistant {
   }
 
   async rememberResource(url, tabId) {
-    const id = projectId(this.taskConfig().targetUrl);
+    const id = this.taskConfig().projectId;
     const row = id ? await idbGet('projects', id) : null;
     if (row) await idbPut('projects', { ...row, lastResourceUrl: url, lastTabId: tabId });
   }
@@ -720,11 +709,11 @@ export class PublishAssistant {
     const rt = getState().publishRuntime;
     // 连续模式可能已跳到提交结果页：只允许登记当前会话绑定的原始资源页。
     // 若 URL 仍停在候选页，也允许用户亲自完成提交后再登记。
-    const url = resourceUrl || tab.url;
+    const sourceUrl = resourceUrl || tab.url, url = pageUrl(sourceUrl);
     const project = !requirePrepared && resourceUrl && tab.url !== resourceUrl
-      ? await idbGet('projects', projectId(cfg.targetUrl)) : null;
-    const remembered = project?.lastResourceUrl === url && project?.lastTabId === tab.id;
-    if (!/^https?:\/\//i.test(url) || (requirePrepared && ((rt?.sourceUrl || rt?.resourceUrl) !== url || rt.stage !== 'awaiting_review'))
+      ? await idbGet('projects', cfg.projectId) : null;
+    const remembered = project?.lastResourceUrl === sourceUrl && project?.lastTabId === tab.id;
+    if (!url || (requirePrepared && ((rt?.sourceUrl || rt?.resourceUrl) !== sourceUrl || rt.stage !== 'awaiting_review'))
       || (resourceUrl && !requirePrepared && (rt?.sourceUrl || rt?.resourceUrl) !== resourceUrl && tab.url !== resourceUrl && !remembered))
       return { ok: false, error: '无法确认原资源页正在等待人工确认，请停止连续准备并核对后再记录' };
     // 网页点提交后若跳到了另一页，确认必须来自同一个专用标签；不接受用其他网页冒充结果页。
@@ -734,14 +723,21 @@ export class PublishAssistant {
       if (await idbGet('published', [url, cfg.targetUrl]))
         return { ok: false, error: '该页面与当前目标地址已有发布记录' };
       const refDomain = (domain || '').trim() || (rt && rt.resourceUrl === url ? rt.refDomain : '') || '';
-      await idbPut('published', { url, targetUrl: cfg.targetUrl, targetDomain: refDomain,
-        taskName: cfg.name || '', publishedAt: fmtDateTime(), status: ['ok', 'pending'].includes(status) ? status : 'manual',
-        comment: String(note || '').trim(), failReason: '人工核对网页结果后确认' });
+      const previousAttempt = await idbGet('publishAttempts', [url, cfg.targetUrl]);
+      const now = status === 'submitted' && previousAttempt?.clickedAt ? previousAttempt.clickedAt : Date.now();
+      const savedStatus = ['ok', 'pending', 'submitted'].includes(status) ? status : 'manual';
+      await idbUpdate('published', [url, cfg.targetUrl], (row) => {
+        if (row) throw new Error('该页面与当前目标地址已有发布记录');
+        return { url, targetUrl: cfg.targetUrl, projectId: cfg.projectId, targetDomain: refDomain,
+          taskName: cfg.name || '', publishedAt: fmtDateTime(now), submittedAt: now, status: savedStatus,
+          backlinkCheck: newBacklinkCheck(now), comment: String(note || '').trim(),
+          failReason: savedStatus === 'submitted' ? '人工确认已经提交，链接是否出现由后续回查判断' : '人工核对网页结果后确认' };
+      });
       await this.verifyResourceFromResult(url, status);
       // 人工记录的发布结果同步到共享资源，项目结果仍按目标地址独立保存。
       getState().lastPublish = { url, targetUrl: cfg.targetUrl, taskName: cfg.name,
-        publishedAt: fmtDateTime(), status: ['ok', 'pending'].includes(status) ? status : 'manual', note: String(note || '').trim() };
-      if (rt && (rt.sourceUrl || rt.resourceUrl) === url) {
+        projectId: cfg.projectId, publishedAt: fmtDateTime(now), status: savedStatus, note: String(note || '').trim() };
+      if (rt && (rt.sourceUrl || rt.resourceUrl) === sourceUrl) {
         rt.stage = 'awaiting_steps';
         rt.manual = { ...(rt.manual || {}), comment: null, translation: '', identity: null };
         rt.uiStatus = { key: 'asstPublishedMarked' };
@@ -855,13 +851,30 @@ export class PublishAssistant {
 
   /** 批量准备清单：只读 IDB，不自动提交；明确任务目标后才允许排队。 */
   async batchCandidates() {
-    const target = this.taskConfig().targetUrl;
+    const cfg = this.taskConfig(), target = cfg.targetUrl;
     if (!/^https?:\/\//i.test(target)) return { ok: false, error: '请先在「当前任务」填写有效的目标网址' };
     const [analysis, published, skips] = await Promise.all([
       idbGetAll('analysis'), idbGetAll('published'), idbGetAll('projectSkips'),
     ]);
     const skipped = new Set(skips.filter((r) => projectId(r.targetUrl) === projectId(target)).map((r) => r.url));
-    const project = await idbGet('projects', projectId(target));
+    const project = await idbGet('projects', cfg.projectId);
+    const daily = project ? await loadDailyProgress(cfg.projectId) : null;
+    if (daily) {
+      const resources = [], seen = new Set(), ignored = new Set([...skips, ...published]
+        .filter((r) => belongsToProject(r, cfg.projectId)).map((r) => pageUrl(r.url)));
+      for (const t of daily.targets) {
+        let left = Math.min(t.remaining, daily.remaining - resources.length);
+        const candidates = selectPublishCandidates(analysis, published, t.targetUrl)
+          .sort((a, b) => Number(b.url === project.lastResourceUrl) - Number(a.url === project.lastResourceUrl));
+        for (const r of candidates) {
+          if (left <= 0) break;
+          if (seen.has(pageUrl(r.url)) || ignored.has(pageUrl(r.url))) continue;
+          seen.add(pageUrl(r.url)); left--;
+          resources.push({ url: r.url, targetDomain: r.targetDomain || '', type: r.type || 'blog_comment', targetUrl: t.targetUrl });
+        }
+      }
+      return { ok: true, resources, dailyPlan: daily };
+    }
     return { ok: true, resources: selectPublishCandidates(analysis, published, target)
       .filter((r) => !skipped.has(r.url))
       .sort((a, b) => Number(b.url === project?.lastResourceUrl) - Number(a.url === project?.lastResourceUrl))

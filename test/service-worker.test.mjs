@@ -37,6 +37,7 @@ globalThis.chrome = {
 let idbPutAll, idbGetAll, getState, resetStatsRefreshDebounce;
 const sendMsg = (msg) => new Promise((resolve) => listeners.onMessage(msg, {}, resolve));
 
+
 before(async () => {
   ({ resetStatsRefreshDebounce } = await import('../extension/background/service-worker.js'));
   ({ idbPutAll, idbGetAll } = await import('../extension/lib/idb.js'));
@@ -502,4 +503,53 @@ test('手动新增 URL 默认待验证并加入项目队列，保留原失效链
   for(const invalid of ['','example.com','javascript:alert(1)','https://user:pass@example.com']) {
     assert.equal((await sendMsg({type:'addResourceUrl',url:invalid})).code,'resourceUrlInvalid');
   }
+});
+
+test('每日计划与已提交：多内页归同一项目，人工确认不等待链接，也不自动验证资源', async () => {
+  const { localDay } = await import('../extension/lib/daily-plan.js');
+  const { idbGet, idbPut } = await import('../extension/lib/idb.js');
+  const home='https://daily-plan.example', inner=home+'/tool', url='https://daily-resource.example/article', date=localDay();
+  let r=await sendMsg({type:'saveProject',name:'每日计划测试',targetUrl:home});
+  assert.equal(r.ok,true); assert.equal(r.snapshot.dailyPlan.total,10);
+  r=await sendMsg({type:'dailyPlan:save',projectId:home,date,targets:[{targetUrl:home,count:18},{targetUrl:inner,count:1},{targetUrl:home+'/other',count:1}]});
+  assert.equal(r.ok,true); assert.equal(r.snapshot.dailyPlan.total,20);
+  assert.equal((await sendMsg({type:'dailyPlan:get',date:'2026-02-30'})).ok,false);
+  await idbPutAll('analysis',[{targetDomain:'peer-a',url,status:'ready',annotations:{verification:'unverified'}},
+    {targetDomain:'peer-b',url,status:'ready'},{targetDomain:'peer-a',url:url+'/keep',status:'ready'}]);
+  await idbPutAll('backlinks',[{targetDomain:'peer-a',url},{targetDomain:'peer-b',url}]);
+  r=await sendMsg({type:'dailyPlan:selectTarget',projectId:home,targetUrl:inner,url});
+  assert.equal(r.ok,true); assert.equal(r.snapshot.assistantTask.projectId,home);
+  assert.equal(r.snapshot.assistantTask.targetUrl,inner);
+  // 模拟持久化的人工点击状态，不读取或模拟网页 DOM。
+  await idbPut('publishAttempts',{id:'daily-manual',url,targetUrl:inner,projectId:home,mode:'manual',state:'submitting',tabId:12});
+  getState().publishRuntime={sourceUrl:url,resourceUrl:url,tabId:12,stage:'awaiting_review',manual:{comment:'准备的评论'}};
+  const query=chrome.tabs.query;
+  chrome.tabs.query=async()=>[{id:12,url:url+'/thanks'}];
+  try {
+    r=await sendMsg({type:'pub:markSubmitted',resourceUrl:url,expectedTabId:12,expectedTargetUrl:inner,note:'人工提交'});
+    assert.equal(r.ok,true,JSON.stringify(r));
+    assert.equal(r.snapshot.dailyPlan.done,1);
+    assert.equal(r.snapshot.dailyPlan.targets.find((t)=>t.targetUrl===inner).remaining,0);
+    const row=await idbGet('published',[url,inner]);
+    assert.equal(row.status,'submitted'); assert.equal(row.projectId,home);
+    assert.equal(row.backlinkCheck.status,'pending');
+    assert.equal(row.backlinkCheck.nextCheckAt-row.submittedAt,86400000);
+    assert.equal((await idbGet('analysis',['peer-a',url])).annotations.verification,'unverified');
+    assert.equal((await idbGet('publishAttempts',[url,inner])).state,'confirmed');
+    assert.equal((await sendMsg({type:'pub:markSubmitted',resourceUrl:url,expectedTabId:12,expectedTargetUrl:inner})).ok,false);
+  } finally { chrome.tabs.query=query; }
+  r=await sendMsg({type:'selectProject',id:home});
+  assert.equal(r.snapshot.projectHistory.some((p)=>p.url===url && p.targetUrl===inner),true);
+  assert.equal(r.snapshot.dailyPlan.done,1);
+  assert.equal((await sendMsg({type:'getBatchQueue'})).resources.some((row)=>row.url===url),false,'换目标后不能再次评论同一来源页');
+  // 只删除这个来源页面的全部归档，保留同域其他页面和提交历史。
+  r=await sendMsg({type:'deleteLibraryResource',url}); assert.equal(r.ok,true);
+  assert.equal((await idbGetAll('analysis')).some((row)=>row.url===url),false);
+  assert.equal((await idbGetAll('backlinks')).some((row)=>row.url===url),false);
+  assert.equal((await idbGetAll('analysis')).some((row)=>row.url===url+'/keep'),true);
+  assert.ok(await idbGet('published',[url,inner])); assert.equal(r.snapshot.dailyPlan.done,1);
+  r=await sendMsg({type:'dailyPlan:save',projectId:home,date,targets:[{targetUrl:home,count:3}]});
+  assert.equal(r.ok,true); assert.equal(r.snapshot.dailyPlan.done,1); assert.equal(r.snapshot.dailyPlan.remaining,2);
+  const tomorrow=localDay(Date.now()+86400000);
+  assert.equal((await sendMsg({type:'dailyPlan:get',date:tomorrow})).plan.targets[0].count,10);
 });

@@ -8,12 +8,14 @@ import { missingPublishSteps } from '../lib/workflow.js';
 import { LIMITS } from '../lib/config.js';
 import { projectId } from '../lib/projects.js';
 import { pageUrl, siteQuery } from '../lib/backlink-log.js';
+import { localDay } from '../lib/daily-plan.js';
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
 const host = (url) => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; } };
 let snapshot = null, view = 'projects', queue = [], library = [], session = null;
-let transitionBusy = false, editingProjectId = '', projectSaving = false, outcome = '';
+let transitionBusy = false, editingProjectId = '', projectSaving = false;
+let dailyEditor = null, dailyRequest = 0, dailySaving = false, checkLimit = 60;
 let libraryLimit = 60, historyLimit = 60, activeTab = null, currentLanguage = '';
 let projectSwitch = 0, queueRequest = 0, annotationUrl = '', annotationsSaving = false;
 let localBatchId = '', batchStarting = false;
@@ -42,8 +44,9 @@ async function rpc(message, { signal, timeout = 15000 } = {}) {
   } finally { clearTimeout(timer); }
 }
 function task() { return snapshot?.assistantTask || {}; }
-function selectedProject() { return snapshot?.projects?.find((p) => p.id === projectId(task().targetUrl)); }
-function live(s) { return session === s && !s.controller.signal.aborted && projectId(task().targetUrl) === s.targetUrl; }
+function ownerId() { return projectId(task().projectId || task().targetUrl); }
+function selectedProject() { return snapshot?.projects?.find((p) => p.id === ownerId()); }
+function live(s) { return session === s && !s.controller.signal.aborted && ownerId() === s.projectId && projectId(task().targetUrl) === s.targetUrl; }
 function setCommentEditor(value) {
   const source = new DOMParser().parseFromString(String(value), 'text/html');
   const fragment = document.createDocumentFragment();
@@ -72,8 +75,7 @@ function getCommentEditor() {
   return [...$('#comment-editor').childNodes].map(serialize).join('').trim();
 }
 function resetOutcome() {
-  outcome = ''; $('#result-note').value = '';
-  document.querySelectorAll('[data-outcome]').forEach((b) => b.setAttribute('aria-pressed', 'false'));
+  $('#result-note').value = '';
 }
 function navigate(next) {
   if (view === 'workspace' && next !== 'workspace' && localBatchId) {
@@ -98,10 +100,10 @@ function acceptSnapshot(next) {
     $('#comment-editor').dataset.placeholder = t('commentDraftPh');
     $('#language').value = currentLanguage; document.documentElement.lang = currentLanguage === 'en' ? 'en' : 'zh';
   }
-  if (session && session.targetUrl !== projectId(task().targetUrl)) {
+  if (session && (session.projectId !== ownerId() || session.targetUrl !== projectId(task().targetUrl))) {
     const old = session; session = null; old.controller.abort();
     void chrome.runtime.sendMessage({ type:'pub:cancel', operationId:old.operationId }).catch(() => {});
-    queue = []; view = 'projects'; navigate('projects');
+    queue = []; navigate('workspace');
   }
   const pub = next.publish;
   if (session && pub?.tabId === session.tabId && (pub.sourceUrl || pub.resourceUrl) === session.item.url
@@ -121,50 +123,54 @@ function render() {
   const p = selectedProject();
   $('#app-title').textContent = view === 'workspace' ? p?.name || task().name || t('publishTitle') : t('workspaceName');
   $('#app-subtitle').textContent = view === 'workspace' && p
-    ? t('workspaceProgress', { done:p.confirmed + p.skipped, total:p.confirmed + p.skipped + p.remaining }) : t('workspaceTagline');
+    ? t('todayProgress', { done:p.dailyPlan.done, total:p.dailyPlan.total }) : t('workspaceTagline');
   $('#project-head-actions').hidden = view !== 'workspace';
   $('#project-meter').hidden = view !== 'workspace';
-  $('#project-meter').value = p && p.confirmed + p.skipped + p.remaining ? (p.confirmed + p.skipped) / (p.confirmed + p.skipped + p.remaining) * 100 : 0;
+  $('#project-meter').value = p?.dailyPlan.total ? Math.min(100, p.dailyPlan.done / p.dailyPlan.total * 100) : 0;
   $('#result-dock').hidden = view !== 'workspace' || !session;
   $('#app-footer').hidden = view === 'workspace' && !!session;
   renderProjects(); renderWorkspace(); renderCollection(); renderHistory(); renderLogs(); renderBacklinks();
 }
 function renderProjects() {
   $('#project-list').innerHTML = snapshot.projects?.length ? snapshot.projects.map((p) => {
-    const total = p.confirmed + p.skipped + p.remaining, done = p.confirmed + p.skipped;
+    const total = p.dailyPlan.total, done = p.dailyPlan.done;
     return `<article class="project-row"><div class="project-top"><div><strong>${esc(p.name)}</strong><p>${esc(p.targetUrl)}</p></div><span class="project-mark">${total ? Math.round(done / total * 100) : 0}%</span></div><progress max="${total || 1}" value="${done}" aria-label="${esc(p.name)}"></progress><div class="project-bottom"><p><span>${t('projectCardDone',{n:p.confirmed})}</span><span>${t('projectCardRemaining',{n:p.remaining})}</span><span>${t('projectCardSkipped',{n:p.skipped})}</span></p><button class="button secondary" data-project="${esc(p.id)}" ${transitionBusy ? 'disabled' : ''}>${t('continuePublishing')}</button></div></article>`;
   }).join('') : `<div class="empty-state"><h2>${t('projectListEmpty')}</h2><p>${t('projectListEmptyHint')}</p></div>`;
 }
 function renderWorkspace() {
   const s = session;
   const batch = snapshot?.publishBatch, running = !!localBatchId && batch?.id === localBatchId && batch.active;
-  $('#publish-mode').disabled = running || submitting(); $('#publish-limit').disabled = running || submitting();
+  $('#publish-mode').disabled = running || submitting();
+  $('#daily-plan-button').disabled = transitionBusy || submitting();
   if (!running && !batchStarting) {
     $('#publish-mode').value = snapshot.settings.publishMode || 'manual';
-    if (document.activeElement !== $('#publish-limit')) $('#publish-limit').value = snapshot.settings.publishLimit || 10;
   }
-  $('#start-batch').hidden = running; $('#start-batch').disabled = batchStarting || submitting() || !!s?.busy || transitionBusy;
+  $('#start-batch').hidden = running; $('#start-batch').disabled = batchStarting || submitting() || !!s?.busy || transitionBusy || !snapshot.dailyPlan?.remaining;
   $('#stop-batch').hidden = !running && !submitting();
   $('#dock-stop-batch').hidden = !running && !submitting();
-  $('#dock-help').textContent = t(running ? (batch.mode==='auto'?'publishModeAuto':'submissionArmed') : 'manualPublishHint');
+  $('#dock-help').textContent = t(running && batch.mode==='auto' ? 'publishModeAuto' : 'manualPublishHint');
   $('#batch-progress').textContent = batch ? t('batchProgress',{done:batch.completed,limit:batch.limit})
     + (!batch.active ? ' · ' + (batch.reason || t(batch.completed >= batch.limit ? 'batchLimitReached' : 'batchStopped')) : '') : '';
   const daily = snapshot.backlinkStats || {today:0,todayDomains:[]};
-  $('#daily-summary').textContent = t('dailySummary',{n:daily.today,domains:daily.todayDomains.join(', ') || '—'});
-  const warnings = [daily.todayDomains.includes(host(s?.item.url)) ? t('dailyDuplicate') : '', daily.today >= 10 ? t('dailyLimit') : ''].filter(Boolean);
+  const plan = snapshot.dailyPlan;
+  $('#daily-summary').textContent = plan ? t('todayProgress',{done:plan.done,total:plan.total}) : '';
+  $('#target-progress').innerHTML = (plan?.targets || []).map((r) => `<p><span>${esc(r.targetUrl)}</span><strong>${r.done} / ${r.count}</strong></p>`).join('')
+    + (plan?.otherDone ? `<p>${t('otherTargetsDone',{n:plan.otherDone})}</p>` : '');
+  const warnings = [daily.todayDomains.includes(host(s?.item.url)) ? t('dailyDuplicate') : ''].filter(Boolean);
   $('#daily-warning').textContent = warnings.join(' '); $('#daily-warning').hidden = !warnings.length;
   $('#current-empty').hidden = !!s; $('#current-content').hidden = !s;
   const project = selectedProject();
-  const completed = project && !project.remaining && (project.confirmed || project.skipped);
-  $('#workspace-empty-title').textContent = t(completed ? 'projectQueueDone' : 'readyToPublish');
-  $('#workspace-empty-description').textContent = t(completed ? 'projectQueueDoneHint' : 'continueWorkHint');
-  $('#start-project').disabled = transitionBusy || !project?.remaining;
+  const completed = plan && !plan.remaining;
+  $('#workspace-empty-title').textContent = t(completed ? 'todayComplete' : 'readyToPublish');
+  $('#workspace-empty-description').textContent = t(completed ? 'todayCompleteHint' : 'continueWorkHint');
+  $('#start-project').disabled = transitionBusy || !plan?.remaining || !queue.length;
   $('#upcoming').hidden = !s;
   if (!s) return;
   const upcoming = queue.filter((r) => r.url !== s.item.url).slice(0, 1);
   $('#upcoming').innerHTML = `<div class="queue-heading">${t('upNextHeading')}</div>` + (upcoming.map((r) => `<button class="queue-row" data-queue="${esc(r.url)}" ${transitionBusy ? 'disabled' : ''}><div class="row-copy"><strong>${esc(host(r.url))}</strong><small>${esc(r.url)}</small></div><span class="queue-tag">${t('nextResource')}</span></button>`).join('') || `<p class="queue-empty">${t('noMoreUpcoming')}</p>`);
   $('#resource-host').textContent = host(s.item.url);
   $('#resource-url').textContent = s.item.url;
+  $('#current-target').textContent = t('currentTarget',{url:s.targetUrl});
   const resource = snapshot.resources?.find((r) => r.url === s.item.url);
   $('#resource-dr').textContent = resource?.domainRating != null ? `DR ${resource.domainRating}` : '';
   $('#resource-dr').hidden = resource?.domainRating == null;
@@ -190,19 +196,20 @@ function renderWorkspace() {
   $('#article-title').textContent = s.manual?.sumTitle || t('articleNotRead');
   $('#article-summary').textContent = s.manual?.summary || t('articleNotReadHint');
   if (document.activeElement !== $('#locate-domain')) $('#locate-domain').value = s.item.targetDomain || '';
-  $('#outcome-options').hidden = running;
-  $('#save-next').hidden = running;
-  $('#result-note').hidden = running;
-  $('#save-next').disabled = !outcome || transitionBusy || s.busy || locked;
+  const automatic = running && batch.mode === 'auto';
+  $('#save-next').hidden = automatic;
+  $('#result-note').hidden = automatic;
+  $('#save-next').disabled = transitionBusy || s.busy || currentAttempt()?.state === 'confirmed' || (submitting() && currentAttempt()?.mode === 'auto');
+  $('#record-failure').disabled = transitionBusy || (submitting() && currentAttempt()?.mode === 'auto');
   $('#skip-next').disabled = transitionBusy || submitting();
   $('#invalidate-resource').disabled = transitionBusy || submitting() || !snapshot.resources?.some((r) => r.url === s.item.url && r.enabled);
   $('#dock-saving').textContent = transitionBusy ? t('savingProgress') : '';
   $('#result-dock').setAttribute('aria-busy', String(transitionBusy));
 }
 async function loadQueue() {
-  const request = ++queueRequest, target = projectId(task().targetUrl);
+  const request = ++queueRequest, target = ownerId();
   const response = await rpc({type:'getBatchQueue'});
-  if (request === queueRequest && target === projectId(task().targetUrl)) { queue = response.resources; renderWorkspace(); }
+  if (request === queueRequest && target === ownerId()) { queue = response.resources; renderWorkspace(); }
   return response.resources;
 }
 async function loadLibrary() {
@@ -264,8 +271,8 @@ function renderLibrary() {
   $('#library-context').textContent = task().targetUrl ? t('libraryContext',{name:task().name || task().targetUrl}) : t('projectNeedFirst');
   $('#resource-list').innerHTML = rows.slice(0,libraryLimit).map((r) => {
     const invalid = disabled.has(r.url);
-    const projectLabel = t(({ ok: 'resultOk', pending: 'resultPending', manual: 'resultManual', failed: 'resultFailed', skipped: 'resultSkipped' })[r.projectStatus] || 'projectUnprocessed');
-    return `<article class="library-row"><div class="resource-row-head"><strong>${esc(host(r.url))}${r.domainRating != null ? ` <span class="resource-dr">DR ${r.domainRating}</span>` : ''}</strong><span class="resource-badges">${annotationBadges(r.annotations, invalid, r.commentLinks)}</span></div><p>${esc(r.url)}</p>${r.annotations?.note ? `<p class="resource-note">${t('resourceNote')}：${esc(r.annotations.note)}</p>` : ''}${task().targetUrl ? `<p class="project-resource-status">${t('currentProjectState')}：<span class="badge ${esc(r.projectStatus)}">${projectLabel}</span>${r.projectNote ? ` · ${esc(r.projectNote)}` : ''}</p>` : ''}<div class="row-actions"><button class="text-button" data-use="${esc(r.url)}" ${invalid || transitionBusy ? 'disabled' : ''}>${t('useResource')}</button><button class="text-button" data-preview="${esc(r.url)}">${t('openPage')}</button><button class="text-button" data-annotate="${esc(r.url)}">${t('resourceAnnotations')}</button><button class="text-button" data-toggle-resource="${esc(r.url)}">${t(invalid?'resEnableUrl':'resDisableUrl')}</button></div></article>`;
+    const projectLabel = t(({ submitted: 'resultSubmitted', ok: 'resultOk', pending: 'resultPending', manual: 'resultManual', failed: 'resultFailed', skipped: 'resultSkipped' })[r.projectStatus] || 'projectUnprocessed');
+    return `<article class="library-row"><div class="resource-row-head"><strong>${esc(host(r.url))}${r.domainRating != null ? ` <span class="resource-dr">DR ${r.domainRating}</span>` : ''}</strong><span class="resource-badges">${annotationBadges(r.annotations, invalid, r.commentLinks)}</span></div><p>${esc(r.url)}</p>${r.annotations?.note ? `<p class="resource-note">${t('resourceNote')}：${esc(r.annotations.note)}</p>` : ''}${task().targetUrl ? `<p class="project-resource-status">${t('currentProjectState')}：<span class="badge ${esc(r.projectStatus)}">${projectLabel}</span>${r.projectNote ? ` · ${esc(r.projectNote)}` : ''}</p>` : ''}<div class="row-actions"><button class="text-button" data-use="${esc(r.url)}" ${invalid || transitionBusy ? 'disabled' : ''}>${t('useResource')}</button><button class="text-button" data-preview="${esc(r.url)}">${t('openPage')}</button><button class="text-button" data-annotate="${esc(r.url)}">${t('resourceAnnotations')}</button>${invalid?`<button class="text-button" data-toggle-resource="${esc(r.url)}">${t('resEnableUrl')}</button>`:''}<button class="text-button danger" data-delete-resource="${esc(r.url)}">${t('deleteResource')}</button></div></article>`;
   }).join('') || `<div class="empty-state"><p>${t('noResources')}</p></div>`;
   $('#more-resources').hidden = rows.length <= libraryLimit;
 }
@@ -302,7 +309,7 @@ async function enterProject(id) {
     const pub = snapshot.publish;
     const savedTab = pub?.tabId ? await chrome.tabs.get(pub.tabId).catch(() => null) : null;
     if (request !== projectSwitch) return;
-    if (savedTab) {
+    if (savedTab && pub.stage === 'awaiting_review') {
       const url = pub.sourceUrl || pub.resourceUrl;
       await chrome.tabs.update(pub.tabId,{active:true});
       if (request !== projectSwitch) return;
@@ -316,7 +323,7 @@ async function enterProject(id) {
   finally { transitionBusy=false;render(); }
 }
 function makeSession(item,tabId=null) {
-  return {item,tabId,targetUrl:projectId(task().targetUrl),pageUrl:item.url,operationId:crypto.randomUUID(),
+  return {item,tabId,projectId:ownerId(),targetUrl:projectId(task().targetUrl),pageUrl:item.url,operationId:crypto.randomUUID(),
     controller:new AbortController(),manual:{},busy:false,dirty:false,status:t('openingResource'),startedAt:Date.now()};
 }
 async function cancelCurrent() {
@@ -338,6 +345,9 @@ async function nextResource(reuseTabId=null) {
 }
 async function openItem(item,reuseTabId=null) {
   if (!selectedProject()) { toast(t('projectNeedFirst'),true); navigate('projects'); return; }
+  const targetUrl = item.targetUrl || snapshot.dailyPlan?.targets.find((r) => r.remaining > 0)?.targetUrl;
+  session = null;
+  await rpc({type:'dailyPlan:selectTarget',projectId:ownerId(),targetUrl,url:item.url});
   const s = makeSession(item,reuseTabId); session = s; resetOutcome(); setCommentEditor('');
   navigate('workspace'); render();
   try {
@@ -389,7 +399,7 @@ async function prepareResource(s,onlyStep=null) {
       s.status=t(({checkForm:'asstCheckingForm',summarize:'asstSummarizing',genComment:'asstGenerating',detectForm:'asstDetecting',fill:'asstFilling'})[step]);
       renderWorkspace();
       const response=await rpc({type:'pub:step',step,expectedTabId:s.tabId,expectedUrl:s.pageUrl,
-        operationId:s.operationId,sourceUrl:s.item.url,expectedTargetUrl:s.targetUrl,expectedDocumentId:s.documentId},{signal:s.controller.signal,timeout:(snapshot.settings.aiTimeoutMs || 20000)*4+30000});
+        operationId:s.operationId,sourceUrl:s.item.url,expectedProjectId:s.projectId,expectedTargetUrl:s.targetUrl,expectedDocumentId:s.documentId},{signal:s.controller.signal,timeout:(snapshot.settings.aiTimeoutMs || 20000)*4+30000});
       if (!live(s)) return;
       await rpc({type:'getSnapshot'},{signal:s.controller.signal});
       if (!live(s)) return;
@@ -415,11 +425,11 @@ async function armSubmission(s) {
 async function handleSubmission() {
   const s=session, a=currentAttempt();
   if (!s || !a || a.operationId !== s.operationId || view !== 'workspace') return;
-  if (a.state === 'submitting') { s.status=t('submissionWaiting');renderWorkspace();return; }
+  if (a.state === 'submitting') { s.status=t(a.mode==='manual'?'manualConfirmation':'submissionWaiting');renderWorkspace();return; }
   if (['unknown','failed'].includes(a.state)) {s.status=a.reason;s.error=true;renderWorkspace();return;}
   if (a.state !== 'confirmed' || s.handledAttempt === a.id) return;
   s.handledAttempt=a.id;s.status=t('submissionConfirmed');renderWorkspace();
-  if (!localBatchId || a.batchId !== localBatchId || !snapshot.publishBatch?.active || transitionBusy) return;
+  if (a.mode === 'manual' || !localBatchId || a.batchId !== localBatchId || !snapshot.publishBatch?.active || transitionBusy) return;
   const [active]=await chrome.tabs.query({active:true,currentWindow:true});
   if (session!==s) return;
   if (active?.id!==s.tabId) {await rpc({type:'pub:stopBatch'});localBatchId='';s.status=t('batchReturnToTab');render();return;}
@@ -434,27 +444,25 @@ async function handleSubmission() {
 async function startBatch() {
   if (batchStarting || submitting() || session?.busy) return;
   batchStarting=true;
-  const mode=$('#publish-mode').value, limit=Number($('#publish-limit').value);
+  const mode=$('#publish-mode').value, limit=snapshot.dailyPlan?.remaining || 0;
   try {
     await rpc({type:'pub:startBatch',mode,limit});localBatchId=snapshot.publishBatch.id;
-    if (!session || currentAttempt()?.state === 'confirmed') {
+    if (!session || currentAttempt()?.state === 'confirmed' || !snapshot.dailyPlan?.targets.some((r) => r.targetUrl === session.targetUrl && r.remaining > 0)) {
       const reuse=session?.tabId;await cancelCurrent();session=null;await nextResource(reuse);
     } else await prepareResource(session);
   } catch(e) {toast(e.message,true);localBatchId='';await rpc({type:'pub:stopBatch'}).catch(()=>{});}
   finally {batchStarting=false;render();}
 }
-async function skipOrInvalidate(invalid=false) {
+async function skipOrInvalidate(invalid=false, failed=false) {
   const s=session;
-  if (!s || transitionBusy || submitting()) return;
+  if (!s || transitionBusy || (submitting() && (!failed || currentAttempt()?.mode === 'auto'))) return;
   transitionBusy=true;renderWorkspace();
   try {
+    if (failed) await rpc({type:'project:skip',targetUrl:s.targetUrl,url:s.item.url,status:'failed',note:$('#result-note').value.trim()});
     await cancelCurrent();
     if (invalid) {
-      const resources=library.length?library:(await rpc({type:'getLibraryResources'})).resources;
-      const keys=resources.filter((r)=>r.url===s.item.url).map((r)=>[r.targetDomain,r.url]);
-      if (!keys.length) throw new Error(t('invalidNotInLibrary'));
-      await rpc({type:'setLibraryEnabled',keys,enabled:false});
-    } else await rpc({type:'project:skip',targetUrl:s.targetUrl,url:s.item.url});
+      await rpc({type:'deleteLibraryResource',url:s.item.url});
+    } else if (!failed) await rpc({type:'project:skip',targetUrl:s.targetUrl,url:s.item.url});
     if (session!==s) return;
     session=null;resetOutcome();transitionBusy=false;
     await nextResource(s.tabId);
@@ -464,20 +472,15 @@ async function skipOrInvalidate(invalid=false) {
 }
 async function saveAndNext() {
   const s=session;
-  if (!s || !outcome || s.busy || transitionBusy || submitting()) return;
-  const result=outcome,note=$('#result-note').value.trim();
+  if (!s || s.busy || transitionBusy || (submitting() && currentAttempt()?.mode === 'auto')) return;
+  const note=$('#result-note').value.trim();
   transitionBusy=true;renderWorkspace();
   try {
-    if (result==='failed') {
-      await cancelCurrent();
-      await rpc({type:'project:skip',url:s.item.url,targetUrl:s.targetUrl,status:'failed',note});
-    } else {
       const [active]=await chrome.tabs.query({active:true,currentWindow:true});
       if (active?.id!==s.tabId) throw new Error(t('returnToResource'));
-      await rpc({type:'pub:markPublished',resourceUrl:s.item.url,expectedTabId:s.tabId,expectedTargetUrl:s.targetUrl,
-        domain:s.item.targetDomain || '',status:result,note,requirePrepared:snapshot.publish?.stage==='awaiting_review'});
+      await rpc({type:'pub:markSubmitted',resourceUrl:s.item.url,expectedTabId:s.tabId,expectedProjectId:s.projectId,expectedTargetUrl:s.targetUrl,
+        domain:s.item.targetDomain || '',note,requirePrepared:false});
       await cancelCurrent();
-    }
     if (session!==s) return;
     session=null;resetOutcome();transitionBusy=false;await nextResource(s.tabId);
   } catch(e) {toast(e.message,true);}
@@ -497,6 +500,52 @@ function openProjectEditor(p=null) {
   $('#project-intro').value=p?.siteIntro || '';$('#project-keyword').value=p?.mainKeyword || '';
   $('#project-dialog').showModal();$('#project-name').focus();
 }
+async function loadDailyEditor(date = localDay()) {
+  const request = ++dailyRequest, id = ownerId();
+  dailyEditor = null; $('#save-daily-plan').disabled = true; $('#add-daily-target').disabled = true;
+  try {
+    const response = await rpc({type:'dailyPlan:get',date});
+    if (request !== dailyRequest || id !== ownerId() || view !== 'daily') return;
+    dailyEditor = { ...response.plan, done: response.progress.done, otherDone: response.progress.otherDone };
+    $('#daily-date').value = date;
+    renderDailyEditor();
+  } catch (e) { toast(e.message, true); }
+  finally { if (request === dailyRequest) { $('#save-daily-plan').disabled = dailySaving || !dailyEditor; $('#add-daily-target').disabled = !dailyEditor; } }
+}
+function readDailyTargets() {
+  return [...$('#daily-targets').querySelectorAll('.daily-target-row')].map((row) => ({
+    targetUrl: row.querySelector('[data-target-url]').value.trim(), count: Number(row.querySelector('[data-target-count]').value),
+  }));
+}
+function renderDailyTotal() {
+  const total = readDailyTargets().reduce((sum, row) => sum + row.count, 0);
+  $('#daily-total').textContent = t('dailyPlanTotal',{total,done:dailyEditor?.done || 0});
+}
+function renderDailyEditor() {
+  $('#daily-targets').innerHTML = dailyEditor.targets.map((row) => {
+    const home = projectId(row.targetUrl) === selectedProject().id;
+    return `<div class="daily-target-row"><label>${t(home?'homePage':'innerPage')}<input data-target-url type="url" required value="${esc(row.targetUrl)}" ${home?'readonly':''} placeholder="https://example.com/page"></label><label>${t('planCount')}<input data-target-count type="number" required min="0" max="${LIMITS.dailyPlanMaxCount}" step="1" value="${row.count}"></label>${home?'':`<button type="button" class="text-button danger" data-remove-target>${t('removeTarget')}</button>`}</div>`;
+  }).join('');
+  renderDailyTotal();
+}
+async function openDailySettings() {
+  try {
+    if (!selectedProject()) return;
+    await cancelCurrent(); session = null; localBatchId = '';
+    await rpc({type:'pub:stopBatch'});
+    navigate('daily'); await loadDailyEditor();
+  } catch (e) { toast(e.message, true); }
+}
+async function saveDailyPlan(event) {
+  event.preventDefault();
+  if (dailySaving || !dailyEditor) return;
+  dailySaving = true; $('#save-daily-plan').disabled = true;
+  try {
+    await rpc({type:'dailyPlan:save',projectId:dailyEditor.projectId,date:dailyEditor.date,targets:readDailyTargets()});
+    toast(t('saved')); await loadDailyEditor(dailyEditor.date); await loadQueue();
+  } catch (e) { toast(e.message, true); }
+  finally { dailySaving = false; $('#save-daily-plan').disabled = false; }
+}
 async function saveProject(event) {
   event.preventDefault();if(projectSaving)return;projectSaving=true;$('#save-project').disabled=true;
   try {
@@ -508,10 +557,10 @@ async function saveProject(event) {
     if (!queue.length) toast(t('addResourceFirst'));
   }catch(e){toast(e.message,true);}finally{projectSaving=false;$('#save-project').disabled=false;render();}
 }
-function resultLabel(r) {return t(({ok:'resultOk',pending:'resultPending',failed:'resultFailed',skipped:'resultSkipped'})[r.status] || 'resultManual');}
+function resultLabel(r) {return t(({submitted:'resultSubmitted',ok:'resultOk',pending:'resultPending',failed:'resultFailed',skipped:'resultSkipped'})[r.status] || 'resultManual');}
 function renderHistory() {
   const rows=snapshot.projectHistory || [];
-  $('#history-list').innerHTML=rows.slice(0,historyLimit).map((r)=>`<article class="history-row"><div class="history-head"><span class="badge ${esc(r.status)}">${resultLabel(r)}</span><small>${esc(r.publishedAt || new Date(r.skippedAt).toLocaleDateString())}</small></div><p>${esc(r.url)}</p>${r.comment?`<p class="meta">${esc(r.comment)}</p>`:''}${['skipped','failed'].includes(r.status)?`<button class="text-button" data-retry="${esc(r.url)}">${t('projectRetry')}</button>`:''}</article>`).join('') || `<div class="empty-state"><p>${t('projectResultsEmpty')}</p></div>`;
+  $('#history-list').innerHTML=rows.slice(0,historyLimit).map((r)=>`<article class="history-row"><div class="history-head"><span class="badge ${esc(r.status)}">${resultLabel(r)}</span><small>${esc(r.publishedAt || new Date(r.skippedAt).toLocaleDateString())}</small></div><p>${esc(r.url)}</p><p class="meta">${esc(t('currentTarget',{url:r.targetUrl}))}</p>${r.comment?`<p class="meta">${esc(r.comment)}</p>`:''}${['skipped','failed'].includes(r.status)?`<button class="text-button" data-retry="${esc(r.url)}" data-retry-target="${esc(r.targetUrl)}">${t('projectRetry')}</button>`:''}</article>`).join('') || `<div class="empty-state"><p>${t('projectResultsEmpty')}</p></div>`;
   $('#more-history').hidden=rows.length<=historyLimit;
 }
 function renderBacklinks() {
@@ -520,8 +569,10 @@ function renderBacklinks() {
     .map(([key,n])=>`<span>${esc(t(key,{n}))}</span>`).join('');
   $('#backlink-warning').hidden=stats.total<=LIMITS.backlinkLogWarning;
   $('#cleanup-checks').disabled=exportedCheckTarget!==task().targetUrl;
-  if (document.activeElement?.closest('#backlink-list')) return;
-  $('#backlink-list').innerHTML=(snapshot.backlinkRecords || []).map((r)=>`<article class="check-row" data-url="${esc(r.url)}" data-target="${esc(r.targetUrl)}"><a href="${esc(r.page_url)}" target="_blank" rel="noopener noreferrer">${esc(r.domain)}</a><p>${esc(r.page_url)}</p><p>${esc(t('checkDetails',{published:r.published_at,checked:r.checked_at || t('checkNever')}))}</p><p>${esc(r.status)} · ${esc(r.rel_type || '—')} · page_indexable=${esc(r.page_indexable)}</p>${r.error?`<p class="daily-warning">${esc(r.error)}</p>`:''}${r.nextCheckAt?`<p>${esc(t('checkNext',{time:new Date(r.nextCheckAt).toLocaleString()}))}</p>`:''}<input type="text" value="${esc(r.note)}" aria-label="${esc(t('resultNoteLabel'))}" maxlength="2000"><div class="action-row"><button class="text-button" data-check-action="recheck">${t('checkAgain')}</button><button class="text-button" data-check-action="site">${t('checkSite')}</button><button class="text-button" data-check-action="note">${t('checkNote')}</button></div></article>`).join('') || `<p class="scope-hint">${t('projectResultsEmpty')}</p>`;
+  if (document.activeElement?.matches('#backlink-list input')) return;
+  const records = (snapshot.backlinkRecords || []).filter((r) => $('#check-filter').value !== 'issues' || ['ineffective','removed','unknown'].includes(r.result));
+  $('#more-checks').hidden = records.length <= checkLimit;
+  $('#backlink-list').innerHTML=records.slice(0,checkLimit).map((r)=>`<article class="check-row" data-url="${esc(r.url)}" data-target="${esc(r.targetUrl)}"><a href="${esc(r.page_url)}" target="_blank" rel="noopener noreferrer">${esc(r.domain)}</a><p>${esc(r.page_url)}</p><p>${esc(t('currentTarget',{url:r.targetUrl}))}</p><p>${esc(t('checkDetails',{published:r.published_at,checked:r.checked_at || t('checkNever')}))}</p><p><strong>${esc(t('checkResult_'+r.result))}</strong> · ${esc(r.rel_type || '—')} · ${t('indexHint')} ${esc(r.page_indexable)}</p>${r.error?`<p class="daily-warning">${esc(r.error)}</p>`:''}${r.nextCheckAt?`<p>${esc(t('checkNext',{time:new Date(r.nextCheckAt).toLocaleString()}))}</p>`:''}<input type="text" value="${esc(r.note)}" aria-label="${esc(t('resultNoteLabel'))}" maxlength="2000"><div class="action-row"><button class="text-button" data-check-action="recheck">${t('checkAgain')}</button><button class="text-button" data-check-action="site">${t('checkSite')}</button><button class="text-button" data-check-action="note">${t('checkNote')}</button>${r.inLibrary && ['ineffective','removed'].includes(r.result)?`<button class="text-button danger" data-check-action="delete">${t('deleteResource')}</button>`:''}</div></article>`).join('') || `<p class="scope-hint">${t('projectResultsEmpty')}</p>`;
 }
 function renderCollection() {
   const c=snapshot.collect,busy=c.status!=='idle' || !!c.snowball?.enabled;
@@ -560,12 +611,21 @@ async function refreshActiveTab() {
   [activeTab]=await chrome.tabs.query({active:true,currentWindow:true}).catch(()=>[]);
 }
 function bind() {
+  $('#daily-plan-button').onclick = openDailySettings;
+  $('#daily-back').onclick = () => { navigate('workspace'); void loadQueue().catch((e) => toast(e.message,true)); };
+  $('#daily-date').onchange = () => { void loadDailyEditor($('#daily-date').value); };
+  $('#daily-plan-form').onsubmit = saveDailyPlan;
+  $('#daily-targets').oninput = renderDailyTotal;
+  $('#daily-targets').onclick = (event) => { const button = event.target.closest('[data-remove-target]'); if (button) { button.closest('.daily-target-row').remove(); renderDailyTotal(); } };
+  $('#add-daily-target').onclick = () => { if (!dailyEditor) return; dailyEditor.targets = [...readDailyTargets(),{targetUrl:'',count:1}]; renderDailyEditor(); $('#daily-targets .daily-target-row:last-child input').focus(); };
   $('#start-batch').onclick=startBatch;
   $('#stop-batch').onclick=async()=>{localBatchId='';try{await rpc({type:'pub:stopBatch'});render();}catch(e){toast(e.message,true);}};
   $('#dock-stop-batch').onclick=()=>$('#stop-batch').click();
-  for (const id of ['publish-mode','publish-limit']) $('#'+id).onchange=async()=>{
-    try{await rpc({type:'setSettings',patch:{publishMode:$('#publish-mode').value,publishLimit:Number($('#publish-limit').value)}});}catch(e){toast(e.message,true);}
+  $('#publish-mode').onchange=async()=>{
+    try{await rpc({type:'setSettings',patch:{publishMode:$('#publish-mode').value}});}catch(e){toast(e.message,true);}
   };
+  $('#check-filter').onchange = () => { checkLimit=60;renderBacklinks(); };
+  $('#more-checks').onclick = () => { checkLimit+=60;renderBacklinks(); };
   $('#show-backlinks').onclick=()=>{renderBacklinks();$('#backlinks-dialog').showModal();};
   $('#export-checks').onclick=async()=>{try{const r=await rpc({type:'backlink:export'});const name=host(task().targetUrl).replace(/\.[^.]+$/,'') || 'project';const date=new Date();const stamp=[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('');download(r.csv,`${name}-backlinks-${stamp}.csv`);exportedCheckTarget=task().targetUrl;renderBacklinks();}catch(e){toast(e.message,true);}};
   $('#cleanup-checks').onclick=async()=>{try{await rpc({type:'backlink:cleanup'});exportedCheckTarget='';renderBacklinks();}catch(e){toast(e.message,true);}};
@@ -574,6 +634,7 @@ function bind() {
     try{
       if(b.dataset.checkAction==='site')await chrome.tabs.create({url:siteQuery(row.dataset.url)});
       else if(b.dataset.checkAction==='recheck'){await rpc({type:'backlink:recheck',url:row.dataset.url,targetUrl:row.dataset.target});toast(t('checkQueued'));}
+      else if(b.dataset.checkAction==='delete'){await rpc({type:'deleteLibraryResource',url:row.dataset.url});await loadQueue();renderBacklinks();toast(t('saved'));}
       else {await rpc({type:'backlink:note',url:row.dataset.url,targetUrl:row.dataset.target,note:row.querySelector('input').value});toast(t('saved'));}
     }catch(err){toast(err.message,true);}finally{b.disabled=false;}
   };
@@ -589,7 +650,7 @@ function bind() {
   $('#prepare').onclick=()=>prepareResource(session);
   $('#cancel-prepare').onclick=async()=>{const s=session;try{await cancelCurrent();if(session===s){session={...s,controller:new AbortController(),operationId:crypto.randomUUID(),busy:false,status:t('preparationStopped')};renderWorkspace();}}catch(e){toast(e.message,true);}};
   $('#skip-next').onclick=()=>skipOrInvalidate();$('#invalidate-resource').onclick=()=>skipOrInvalidate(true);$('#save-next').onclick=saveAndNext;
-  $('#outcome-options').onclick=(e)=>{const b=e.target.closest('[data-outcome]');if(!b)return;outcome=b.dataset.outcome;document.querySelectorAll('[data-outcome]').forEach((el)=>el.setAttribute('aria-pressed',String(el===b)));renderWorkspace();};
+  $('#record-failure').onclick=()=>skipOrInvalidate(false,true);
   $('#comment-editor').onpaste=(event)=>{
     event.preventDefault();
     const selection=window.getSelection();
@@ -629,6 +690,7 @@ function bind() {
   $('#resource-list').onclick=async(e)=>{const b=e.target.closest('button');if(!b)return;try{
     if(b.dataset.annotate){await openResourceAnnotations(b.dataset.annotate);return;}
     if(b.dataset.preview){await chrome.tabs.create({url:b.dataset.preview});return;}
+    if(b.dataset.deleteResource){b.disabled=true;await rpc({type:'deleteLibraryResource',url:b.dataset.deleteResource});await loadLibrary();await loadQueue();return;}
     if(b.dataset.use){const item=library.find((r)=>r.url===b.dataset.use);if(!selectedProject()){toast(t('projectNeedFirst'),true);navigate('projects');return;}await cancelCurrent();session=null;await loadQueue();await openItem(item);}
     if(b.dataset.toggleResource){const url=b.dataset.toggleResource,same=library.filter((r)=>r.url===url);b.disabled=true;await rpc({type:'setLibraryEnabled',keys:same.map((r)=>[r.targetDomain,r.url]),enabled:same.some((r)=>!r.enabled)});await loadLibrary();await loadQueue();}
   }catch(err){toast(err.message,true);}finally{renderLibrary();}};
@@ -642,7 +704,7 @@ function bind() {
   $('#export-backlinks').onclick=async()=>{try{const r=await rpc({type:'getBacklinksCsv'});download(r.csv,'backlinks.csv');}catch(e){toast(e.message,true);}};
   $('#add-current-resource').onclick=async()=>{try{await rpc({type:'pub:addResource',domain:$('#manual-domain').value.trim()});toast(t('saved'));navigate('library');}catch(e){toast(e.message,true);}};
   $('#show-history').onclick=()=>{historyLimit=60;renderHistory();$('#history-dialog').showModal();};$('#more-history').onclick=()=>{historyLimit+=60;renderHistory();};
-  $('#history-list').onclick=async(e)=>{const b=e.target.closest('[data-retry]');if(!b)return;try{await rpc({type:'project:retry',targetUrl:task().targetUrl,url:b.dataset.retry});await loadQueue();}catch(err){toast(err.message,true);}};
+  $('#history-list').onclick=async(e)=>{const b=e.target.closest('[data-retry]');if(!b)return;try{await rpc({type:'project:retry',targetUrl:b.dataset.retryTarget,url:b.dataset.retry});await loadQueue();}catch(err){toast(err.message,true);}};
   $('#settings').onclick=()=>chrome.runtime.openOptionsPage();$('#activity').onclick=()=>$('#logs-dialog').showModal();$('#reload').onclick=()=>chrome.runtime.reload();
   $('#copy-logs').onclick=()=>navigator.clipboard.writeText(snapshot.logs.map((r)=>`${fmtTime(r.t)} [${r.src}] ${r.msg}`).join('\n')).then(()=>toast(t('copied')));
   $('#clear-logs').onclick=()=>rpc({type:'clearLogs'}).catch((e)=>toast(e.message,true));$('#log-enabled').onchange=()=>rpc({type:'setSettings',patch:{logEnabled:$('#log-enabled').checked}}).catch((e)=>toast(e.message,true));
