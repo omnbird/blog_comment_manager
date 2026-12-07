@@ -194,19 +194,20 @@ export async function generateIdentity({ title, text, signal }) {
  * 把占位符替换成 <a> 链接：href 的右引号前插入换行（<a href="url\n">锚文本</a>）。
  * 没有占位符时链接追加到正文末尾；锚文本兜底用主关键词。
  */
-export function buildCommentWithLink(text, targetUrl, fallbackAnchor) {
-  const link = (anchor) => `<a href="${targetUrl}\n">${anchor}</a>`;
+export function buildCommentWithLink(text, targetUrl, fallbackAnchor, forcedAnchor = '') {
+  const escape = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const link = (anchor) => `<a href="${escape(targetUrl)}\n">${escape(forcedAnchor || anchor)}</a>`;
   const src = String(text || '').trim();
-  const m = src.match(/\{\{LINK:([^}]+)\}\}/);
+  const m = src.match(/\{\{LINK:([^}]*)\}\}/);
   if (m) {
     const anchor = m[1].trim().slice(0, 100) || fallbackAnchor;
-    return src.replace(/\s*\{\{LINK:[^}]+\}\}/, ' ' + link(anchor)).trim();
+    return src.replace(/\s*\{\{LINK:[^}]*\}\}/, ' ' + link(anchor)).trim();
   }
   return `${src} ${link(fallbackAnchor)}`.trim();
 }
 
 /** 评论生成：按调用方确认的评论外链证据选择正文链接或普通文本。 */
-export async function generateComment({ url, title, text }, { targetUrl, siteIntro = '', mainKeyword = '', articleLang = '', linkMethod = 'comment_body', signal } = {}) {
+export async function generateComment({ url, title, text }, { targetUrl, siteIntro = '', mainKeyword = '', articleLang = '', linkMethod = 'comment_body', anchorText = '', signal } = {}) {
   const system = [
     '你是一位真实的博客读者，要给一篇博客文章写一条自然、相关、有观点的评论。',
     articleLang
@@ -218,7 +219,7 @@ export async function generateComment({ url, title, text }, { targetUrl, siteInt
     linkMethod === 'plain_text' ? '未在已加载的评论正文中发现可点击外链。只输出普通评论文本，不要链接、网址、HTML、Markdown 链接或链接占位符。' : linkMethod === 'website_field' ? '已确认表单有独立网址栏，目标地址将填入网址栏。评论正文不要包含链接、HTML 或链接占位符，只回应文章内容。' : targetUrl ? [
       '评论中要用 {{LINK:锚文本}} 占位符标出提到我网站的链接位置（必须且仅一次）。',
       '在评论中自然加入目标网站的链接，不要求文章与目标网站有严格的共同主题；不要编造产品功能或个人使用经历。',
-      '锚文本可以使用网站名、品牌名、域名、主关键词或自然的描述性文字，按本次评论的上下文自由选择，不套用固定短语；文字应准确描述目标网站，不误导读者。',
+      anchorText ? `本次锚文本必须逐字使用：${anchorText}。不得翻译、改写或增加其他锚文本。` : '锚文本可以使用网站名、品牌名、域名、主关键词或自然的描述性文字，按本次评论的上下文自由选择，不套用固定短语；文字应准确描述目标网站，不误导读者。',
       `主关键词供参考，不要求出现在锚文本中：${mainKeyword || '(未提供)'}`,
       `我的网站：${targetUrl}${siteIntro ? `\n网站介绍：${siteIntro}` : ''}`,
     ].join('\n') : '不要在评论里放任何链接，也不要输出占位符。',
@@ -235,14 +236,16 @@ export async function generateComment({ url, title, text }, { targetUrl, siteInt
     { role: 'user', content: user },
   ], { maxTokens: 1500, temperature: 0.8, json: false, signal });
 
+  const validPlaceholder = (value) => (value.match(/\{\{LINK:[^}]*\}\}/g) || []).length === 1
+    && (!anchorText || !/<a\b|https?:\/\//i.test(value.replace(/\{\{LINK:[^}]*\}\}/g, '')));
   const first = (await call()).trim();
   if (linkMethod === 'plain_text') return first.replace(/\{\{LINK:([^}]*)\}\}/g, '$1').replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/gi, '$1').replace(/(?:https?:\/\/|www\.)[^\s<>"']+/gi, '').replace(/<[^>]*>/g, '').trim();
   if (linkMethod === 'website_field') return first.replace(/\{\{LINK:([^}]*)\}\}/g, '$1').replace(/<a\b[^>]*>([\s\S]*?)<\/a>/gi, '$1');
   if (!targetUrl) return first.replace(/\s*\{\{LINK:[^}]+\}\}/g, '');
-  if (/\{\{LINK:[^}]*\}\}/.test(first)) return buildCommentWithLink(first, targetUrl, mainKeyword || 'this website');
+  if (validPlaceholder(first)) return buildCommentWithLink(first, targetUrl, mainKeyword || 'this website', anchorText);
   // 不带链接的评论对本工具是无效评论：加强措辞重试一次，仍无占位符则报错（上层记失败/助手页可重试）
   const retry = (await call('注意：上一次输出没有包含 {{LINK:锚文本}} 占位符，这次必须包含且仅一次——从摘要里找与我网站主题最接近的点自然带出。')).trim();
-  if (/\{\{LINK:[^}]*\}\}/.test(retry)) return buildCommentWithLink(retry, targetUrl, mainKeyword || 'this website');
+  if (validPlaceholder(retry)) return buildCommentWithLink(retry, targetUrl, mainKeyword || 'this website', anchorText);
   throw new Error('评论未带链接：AI 两次输出都未包含链接占位符');
 }
 

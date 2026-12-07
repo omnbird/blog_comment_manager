@@ -770,6 +770,8 @@ async function handleMessage(msg, sender) {
       return { ok: true, snapshot: await snapshot() };
     case 'pub:armSubmission':
       return await submissions.arm(msg);
+    case 'pub:submissionInvalid':
+      return submissions.invalid(msg, sender);
     case 'pub:submissionClicked':
       return await submissions.clicked(msg, sender);
     case 'backlink:export': {

@@ -12,7 +12,7 @@ import { PUBLISH_SELECTORS, SUBMIT_HINTS, LIMITS } from '../lib/config.js';
 import { idbGet, idbPut, idbPutAll, idbGetAll, idbUpdate } from '../lib/idb.js';
 import { fmtDateTime, samePageUrl, classifySubmitResult, sleep, waitTabComplete, abortable, resourceAnnotationMap } from '../lib/util.js';
 import { projectId, belongsToProject } from '../lib/projects.js';
-import { loadDailyProgress } from '../lib/daily-plan.js';
+import { loadDailyProgress, selectDailyAnchor, validateDailyAnchor, commentAnchor } from '../lib/daily-plan.js';
 import { newBacklinkCheck, pageUrl, manualSubmissionTime } from '../lib/backlink-log.js';
 import { detectForm, generateComment, generateIdentity, summarizeArticle, translateComment } from '../lib/openrouter.js';
 
@@ -478,11 +478,12 @@ export class PublishAssistant {
         const art = (m.summary != null && m.sumTitle != null)
           ? { title: m.sumTitle, summary: m.summary, language: m.artLang || '' }
           : await abortable(this.summarize(url, m.title, m.excerpt, signal), signal);
+        const anchorText = m.commentLinks?.found === true ? selectDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl) : '';
         const comment = await generateComment(
           { url, title: art.title, text: art.summary },
           {
             targetUrl: cfg.targetUrl,
-            siteIntro: cfg.siteIntro,
+            anchorText, siteIntro: cfg.siteIntro,
             mainKeyword: cfg.mainKeyword,
             articleLang: art.language, linkMethod: m.commentLinks?.found === true ? 'comment_body' : 'plain_text', signal,
           },
@@ -512,7 +513,7 @@ export class PublishAssistant {
         }
         // 评论/译文/昵称/邮箱全部落进 rt.manual，由助手页从快照渲染（每个字段带复制按钮）
         check();
-        rt.manual = { ...m, sumTitle: art.title, summary: art.summary, artLang: art.language, comment, translation, identity };
+        rt.manual = { ...m, sumTitle: art.title, summary: art.summary, artLang: art.language, comment, translation, identity, anchorText };
         rt.uiStatus = { key: 'asstCommentDone' };
       } else if (step === 'fill') {
         check();
@@ -522,6 +523,7 @@ export class PublishAssistant {
         if (rows.some((r) => r.url === url && r.enabled === false)) throw new Error('该资源已失效，所有项目均已停用');
         // 评论与身份二选一即可填：个人主页类页面只需身份（昵称/邮箱/网址），没有评论框
         if (!m.comment && !m.identity) throw new Error('请先生成评论（或身份），再执行「自动填写表单」');
+        if (m.commentLinks?.found === true) validateDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl, commentAnchor(m.comment, cfg.targetUrl));
         await begin('asstFilling');
         // 表单识别失败时用默认选择器兜底；仍填不进去可重试，或从助手页复制评论手动粘贴
         if (m.formKind === 'profile' && (!m.form || !m.form.url)) throw new Error('资料页未识别到可编辑的网址字段，不能自动填表');
@@ -726,11 +728,20 @@ export class PublishAssistant {
       const previousAttempt = await idbGet('publishAttempts', [url, cfg.targetUrl]);
       const now = status === 'submitted' ? manualSubmissionTime(previousAttempt, rt, tab.id) : Date.now();
       const savedStatus = ['ok', 'pending', 'submitted'].includes(status) ? status : 'manual';
+      const sameResource = rt && (rt.sourceUrl || rt.resourceUrl) === sourceUrl;
+      const actualComment = previousAttempt && ['submitting','unknown','confirmed'].includes(previousAttempt.state)
+        ? previousAttempt.commentText : sameResource ? rt.manual?.comment : '';
+      const anchorText = commentAnchor(actualComment, cfg.targetUrl);
+      // 已经发生的人工提交必须如实保存，不能因超额或改词而丢掉真实记录。
+      if (anchorText) {
+        try { validateDailyAnchor(await loadDailyProgress(cfg.projectId, now), cfg.targetUrl, anchorText); }
+        catch (e) { addLog('publish', `人工提交锚文本超出计划：${e.message}`, 'warn', url); }
+      }
       await idbUpdate('published', [url, cfg.targetUrl], (row) => {
         if (row) throw new Error('该页面与当前目标地址已有发布记录');
         return { url, targetUrl: cfg.targetUrl, projectId: cfg.projectId, targetDomain: refDomain,
           taskName: cfg.name || '', publishedAt: fmtDateTime(now), submittedAt: now, status: savedStatus,
-          backlinkCheck: newBacklinkCheck(now), comment: String(note || '').trim(),
+          anchorText, backlinkCheck: newBacklinkCheck(now), comment: String(note || '').trim(),
           failReason: savedStatus === 'submitted' ? '人工确认已经提交，链接是否出现由后续回查判断' : '人工核对网页结果后确认' };
       });
       await this.verifyResourceFromResult(url, status);

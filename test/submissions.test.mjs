@@ -133,3 +133,25 @@ test('提交历史已落盘但尝试状态未收尾，重启恢复确认且不�
   assert.equal((await idbGet('published',[a.url,targetUrl])).comment,'原备注');
   assert.equal(getState().publishBatch.completed,1);
 });
+
+test('提交收尾使用持久化的实际正文记锚文本，重启旧快照不能覆盖点击证据',async()=>{
+  await controller.start('manual',10);
+  const old={...attempt(),commentText:`<a href="${targetUrl}">old</a>`};
+  await idbPut('publishAttempts',{...old,commentText:`<a href="${targetUrl}\n">hint &amp; answer</a>`});
+  await controller.finish(old,'submitted','人工确认');
+  assert.equal((await idbGet('published',[old.url,targetUrl])).anchorText,'hint & answer');
+  await controller.finish(old,'submitted','重复确认');
+  assert.equal((await idbGetAll('published')).length,1);
+});
+
+test('网页锚文本校验失败只接受本条框架通知，暂停而不记提交',async()=>{
+  await controller.start('manual',10);
+  const a={...attempt(),state:'armed'}; await idbPut('publishAttempts',a);
+  getState().publishRuntime={operationId:a.operationId,stage:'awaiting_review'};
+  assert.equal((await controller.invalid({id:a.id},{tab:{id:99},frameId:2,documentId:'doc'})).ok,false);
+  assert.equal(getState().publishBatch.active,true);
+  assert.equal((await controller.invalid({id:a.id},{tab:{id:4},frameId:2,documentId:'doc'})).ok,true);
+  assert.equal(getState().publishBatch.active,false);
+  assert.equal((await idbGet('publishAttempts',[a.url,targetUrl])).state,'cancelled');
+  assert.equal((await idbGetAll('published')).length,0);
+});

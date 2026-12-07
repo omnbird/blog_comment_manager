@@ -430,18 +430,39 @@
     const valid = validateForm({ form: lastFill.form, candidateId: lastFill.candidateId });
     if (!valid.ok) return valid;
     const btn = lastFill.submitButton, scope = lastFill.scope;
-    const clicked = () => {
+    const readComment = () => {
+      const field = q(lastFill?.form.comment, scope);
+      return field ? (field.isContentEditable ? field.innerHTML : field.value) : '';
+    };
+    const anchorValid = () => {
+      if (!cfg.expectedAnchor) return true;
+      const template = document.createElement('template');
+      template.innerHTML = readComment();
+      const normalizedUrl = (value) => {
+        try { const u = new URL(value.trim()); u.hash = ''; return u.href.replace(/\/$/, ''); } catch { return ''; }
+      };
+      const links = [...template.content.querySelectorAll('a[href]')].filter((a) => normalizedUrl(a.getAttribute('href')) === normalizedUrl(cfg.targetUrl));
+      const key = (value) => value.trim().replace(/\s+/g, ' ').toLowerCase();
+      return links.length === 1 && key(links[0].textContent) === key(cfg.expectedAnchor);
+    };
+    if (!anchorValid()) return { ok: false, error: '正文锚文本已改变，请重新准备' };
+    const clicked = (event) => {
       const w = window.__BCM_SUBMISSION__;
       if (!w || w.clicked) return;
+      if (!anchorValid()) {
+        event.preventDefault(); event.stopImmediatePropagation();
+        w.validationError = '正文锚文本已改变，请重新准备';
+        void chrome.runtime.sendMessage({ type: 'pub:submissionInvalid', id: cfg.id }).catch(() => {});
+        return;
+      }
       w.clicked = true; w.clickedAt = Date.now(); w.lastMutation = w.clickedAt;
-      const field = q(lastFill?.form.comment,scope);
-      const commentText = field ? (field.isContentEditable ? field.innerHTML : field.value) : '';
+      const commentText = readComment();
       const baseline = window.__BCM_CHECK__?.read({...cfg.checker,commentText});
       w.clickInfo={commentText,baselineMatches:baseline?.matches.length};
       void chrome.runtime.sendMessage({ type: 'pub:submissionClicked', id: cfg.id, clickedAt: w.clickedAt, ...w.clickInfo }).catch(() => {});
     };
-    const click = (e) => { if (e.target === btn || btn.contains(e.target)) clicked(); };
-    const submitted = (e) => { if (e.target === scope || scope.contains(e.target)) clicked(); };
+    const click = (e) => { if (e.target === btn || btn.contains(e.target)) clicked(e); };
+    const submitted = (e) => { if (e.target === scope || scope.contains(e.target)) clicked(e); };
     scope.addEventListener('click', click, true); scope.addEventListener('submit', submitted, true);
     const observer = new MutationObserver(() => { if (window.__BCM_SUBMISSION__) window.__BCM_SUBMISSION__.lastMutation = Date.now(); });
     observer.observe(scope.parentElement || scope, { childList: true, subtree: true, characterData: true, attributes: true });
@@ -458,6 +479,7 @@
     const form = btn.form || btn.closest('form');
     if (form && !form.checkValidity()) return { ok: false, error: '网页表单校验未通过，请人工检查' };
     btn.click();
+    if (w.validationError) return { ok: false, error: w.validationError };
     return { ok: true };
   }
 

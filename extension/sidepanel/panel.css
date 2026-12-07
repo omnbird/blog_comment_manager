@@ -1234,3 +1234,6 @@ footer .text-button,footer select {
 .check-row a { color: var(--accent); }
 .check-row input { margin: 8px 0; }
 .check-row .action-row { flex-wrap: wrap; }
+
+.daily-target-row .anchor-config { grid-column:1/-1; }
+.daily-target-row textarea { width:100%; margin-top:8px; resize:vertical; }

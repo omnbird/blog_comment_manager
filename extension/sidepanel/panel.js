@@ -515,6 +515,8 @@ async function loadDailyEditor(date = localDay()) {
 function readDailyTargets() {
   return [...$('#daily-targets').querySelectorAll('.daily-target-row')].map((row) => ({
     targetUrl: row.querySelector('[data-target-url]').value.trim(), count: Number(row.querySelector('[data-target-count]').value),
+    anchors: row.querySelector('[data-anchors]').value.split('\n'), brandAnchors: row.querySelector('[data-brand-anchors]').value.split('\n'),
+    brandPercent: Number(row.querySelector('[data-brand-percent]').value),
   }));
 }
 function renderDailyTotal() {
@@ -524,7 +526,7 @@ function renderDailyTotal() {
 function renderDailyEditor() {
   $('#daily-targets').innerHTML = dailyEditor.targets.map((row) => {
     const home = projectId(row.targetUrl) === selectedProject().id;
-    return `<div class="daily-target-row"><label>${t(home?'homePage':'innerPage')}<input data-target-url type="url" required value="${esc(row.targetUrl)}" ${home?'readonly':''} placeholder="https://example.com/page"></label><label>${t('planCount')}<input data-target-count type="number" required min="0" max="${LIMITS.dailyPlanMaxCount}" step="1" value="${row.count}"></label>${home?'':`<button type="button" class="text-button danger" data-remove-target>${t('removeTarget')}</button>`}</div>`;
+    return `<div class="daily-target-row"><label>${t(home?'homePage':'innerPage')}<input data-target-url type="url" required value="${esc(row.targetUrl)}" ${home?'readonly':''} placeholder="https://example.com/page"></label><label>${t('planCount')}<input data-target-count type="number" required min="0" max="${LIMITS.dailyPlanMaxCount}" step="1" value="${row.count}"></label><label class="anchor-config">${t('planAnchors')}<textarea data-anchors rows="3" placeholder="${esc(t('planAnchorsPlaceholder'))}">${esc((row.anchors || []).join('\n'))}</textarea></label><label class="anchor-config">${t('planBrandAnchors')}<textarea data-brand-anchors rows="2">${esc((row.brandAnchors || []).join('\n'))}</textarea></label><label class="anchor-config">${t('planBrandPercent')}<input data-brand-percent type="number" min="0" max="100" step="1" required value="${row.brandPercent || 0}"></label><p class="scope-hint anchor-config">${t('planAnchorHelp')}</p>${home?'':`<button type="button" class="text-button danger" data-remove-target>${t('removeTarget')}</button>`}</div>`;
   }).join('');
   renderDailyTotal();
 }

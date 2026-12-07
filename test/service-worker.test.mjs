@@ -573,3 +573,31 @@ test('昨天失败后重新加入，今天未开始批次的人工提交按今�
     assert.equal((await idbGet('publishAttempts',[url,home])).clickedAt,row.submittedAt);
   } finally {chrome.tabs.query=query;}
 });
+
+test('每日锚文本配置通过消息保存并回读，人工提交沿用实际点击词且累计到快照', async () => {
+  const {localDay}=await import('../extension/lib/daily-plan.js');
+  const {idbPut,idbGet}=await import('../extension/lib/idb.js');
+  const home='https://anchors-plan.example',inner=home+'/answers',date=localDay(),url='https://anchors-blog.example/post';
+  let r=await sendMsg({type:'saveProject',name:'锚文本计划',targetUrl:home});
+  assert.equal(r.ok,true);
+  const targets=[{targetUrl:home,count:3,anchors:[home],brandAnchors:['hint answer','hintanswer'],brandPercent:51},
+    {targetUrl:inner,count:2,anchors:['spelling bee answers today']}];
+  r=await sendMsg({type:'dailyPlan:save',projectId:home,date,targets});
+  assert.equal(r.ok,true,JSON.stringify(r));
+  const saved=await sendMsg({type:'dailyPlan:get',date});
+  assert.deepEqual(saved.plan.targets[0].brandAnchors,['hint answer','hintanswer']);
+  assert.equal(saved.plan.targets[0].brandPercent,51);
+  await sendMsg({type:'dailyPlan:selectTarget',projectId:home,targetUrl:inner,url});
+  await idbPut('publishAttempts',{id:'anchor-click',url,targetUrl:inner,projectId:home,mode:'manual',state:'submitting',
+    tabId:12,clickedAt:Date.now(),commentText:`<a href="${inner}\n">spelling bee answers today</a>`});
+  getState().publishRuntime={sourceUrl:url,resourceUrl:url,tabId:12,stage:'awaiting_review',manual:{comment:'旧生成内容'}};
+  const query=chrome.tabs.query;
+  chrome.tabs.query=async()=>[{id:12,url:url+'/thanks'}];
+  try {
+    r=await sendMsg({type:'pub:markSubmitted',resourceUrl:url,expectedTabId:12,expectedTargetUrl:inner});
+    assert.equal(r.ok,true,JSON.stringify(r));
+    assert.equal((await idbGet('published',[url,inner])).anchorText,'spelling bee answers today');
+    assert.equal(r.snapshot.dailyPlan.anchorCounts['spelling bee answers today'],1);
+    assert.equal(r.snapshot.dailyPlan.targets.find((t)=>t.targetUrl===inner).anchorDone,1);
+  } finally { chrome.tabs.query=query; }
+});

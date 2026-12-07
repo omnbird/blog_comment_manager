@@ -323,3 +323,25 @@ test('带链接评论允许品牌锚文本，实际地址仍是当前项目网�
   assert.match(system, /必须且仅一次/);
   assert.doesNotMatch(system, /a quick browser game|a short puzzle break|不使用网站名|链接必须与文章正文有真实交集/);
 });
+
+test('配置锚文本逐字输出，模型改词也不能改变配置，裸网址作为锚文本保留', async () => {
+  const {generateComment}=await import('../extension/lib/openrouter.js');
+  stubFetch('That distinction helps explain the example. {{LINK:模型擅自改词}}');
+  const out=await generateComment({title:'Example',text:'Details'}, {targetUrl:'https://hintanswer.com/hints',anchorText:'spelling bee hints'});
+  assert.ok(out.includes('>spelling bee hints</a>')); assert.ok(!out.includes('模型擅自改词'));
+  const bare=await generateComment({}, {targetUrl:'https://hintanswer.com',anchorText:'https://hintanswer.com'});
+  assert.ok(bare.includes('>https://hintanswer.com</a>'));
+  stubFetch('A useful distinction. {{LINK:}}');
+  const empty=await generateComment({}, {targetUrl:'https://hintanswer.com',anchorText:'hintanswer'});
+  assert.ok(empty.includes('>hintanswer</a>')); assert.ok(!empty.includes('{{LINK'));
+});
+
+test('配置锚文本时拒绝额外链接和多个占位符，最多重试一次', async () => {
+  const {generateComment,buildCommentWithLink}=await import('../extension/lib/openrouter.js');
+  for (const text of ['{{LINK:a}} {{LINK:b}}', '{{LINK:a}} <a href="https://other.example">extra</a>']) {
+    stubFetch(text);
+    await assert.rejects(generateComment({}, {targetUrl:'https://hintanswer.com',anchorText:'hintanswer'}),/占位符/);
+  }
+  const safe=buildCommentWithLink('{{LINK:other}}','https://example.com/?a=1&b=2','fallback','brand & "name"');
+  assert.ok(safe.includes('>brand &amp; &quot;name&quot;</a>'));
+});
