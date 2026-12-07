@@ -2,6 +2,14 @@
 
 > 面向 AI 编码代理的项目说明。读完本文件即可上手修改本项目。
 
+## 本地安装与运行环境（2026-12-07）
+
+- 开发/自动化用独立数据目录 `~/Library/Application Support/bcm-automation`（权限 700），不是 Chrome 头像里的“个人资料”，不出现在头像菜单，只能靠启动参数进入。启动器：`~/Applications/博客评论管理器 Chrome.app`（内部为 `open -na "Google Chrome" --args --user-data-dir=…`，默认不带任何调试端口）。改代码后在 `chrome://extensions` 卡片点 🔄 即可，不必重装。
+- 官方 Chrome 137+ 不能程序化安装本地扩展：`--load-extension` 失效、CDP 的 `Extensions.loadUnpacked` 仅当前会话有效（重启即消失）、策略只允许商店强装。本地已解压扩展必须经 `chrome://extensions` 界面装一次才持久；需要自动化时临时加 `--remote-debugging-port` + `--enable-unsafe-extension-debugging`，仅绑定 127.0.0.1，用完关闭。长期免手动可换 Chrome for Testing。
+- 资源清单导入只发 `importResources` 消息（与面板「导入资源清单」同一入口，内部 `parseDelimited` + `mapResourceRows` 后按 `[targetDomain,url]` 合并），不要直写 IndexedDB。CSV 的 `domain` 是资源自身域名，不是同行域名（后者读 `urlTo` / `Discovered From` / `同行域名`），否则 `targetDomain` 为空。
+- 验证码、登录与最终 Submit 归人工：检测到验证/登录页停住，不导航、不刷新、不抢焦点，人工在同一窗口处理后再继续；不绕验证码（不打码、不伪造 `navigator.webdriver`、不注入绕过脚本）。
+- 上述细节与命令见 `docs/工作台使用流程.md` 的「专用浏览器配置与本地安装」。
+
 ## 每日计划与提交确认（2026-12-07）
 
 - 本次在现有工作台增量修改，不引入 Domain/Page/槽位模型。IDB v8 新增 `dailyPlans`，主键 `[projectId,date]`。项目 ID 沿用原主地址；`assistantTask.projectId` 是项目身份，`targetUrl` 是本条实际目标，可以是当天配置的内页。新发布与跳过记录保存 `projectId`；旧记录缺省仍按原 targetUrl 归属，不能自动吞并旧内页项目。
