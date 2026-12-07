@@ -13,7 +13,7 @@ import { idbGet, idbPut, idbPutAll, idbGetAll, idbUpdate } from '../lib/idb.js';
 import { fmtDateTime, samePageUrl, classifySubmitResult, sleep, waitTabComplete, abortable, resourceAnnotationMap } from '../lib/util.js';
 import { projectId, belongsToProject } from '../lib/projects.js';
 import { loadDailyProgress } from '../lib/daily-plan.js';
-import { newBacklinkCheck, pageUrl } from '../lib/backlink-log.js';
+import { newBacklinkCheck, pageUrl, manualSubmissionTime } from '../lib/backlink-log.js';
 import { detectForm, generateComment, generateIdentity, summarizeArticle, translateComment } from '../lib/openrouter.js';
 
 /** AI 表单识别失败时的兜底选择器（WordPress 默认评论表单） */
@@ -724,7 +724,7 @@ export class PublishAssistant {
         return { ok: false, error: '该页面与当前目标地址已有发布记录' };
       const refDomain = (domain || '').trim() || (rt && rt.resourceUrl === url ? rt.refDomain : '') || '';
       const previousAttempt = await idbGet('publishAttempts', [url, cfg.targetUrl]);
-      const now = status === 'submitted' && previousAttempt?.clickedAt ? previousAttempt.clickedAt : Date.now();
+      const now = status === 'submitted' ? manualSubmissionTime(previousAttempt, rt, tab.id) : Date.now();
       const savedStatus = ['ok', 'pending', 'submitted'].includes(status) ? status : 'manual';
       await idbUpdate('published', [url, cfg.targetUrl], (row) => {
         if (row) throw new Error('该页面与当前目标地址已有发布记录');
@@ -736,7 +736,7 @@ export class PublishAssistant {
       await this.verifyResourceFromResult(url, status);
       // 人工记录的发布结果同步到共享资源，项目结果仍按目标地址独立保存。
       getState().lastPublish = { url, targetUrl: cfg.targetUrl, taskName: cfg.name,
-        projectId: cfg.projectId, publishedAt: fmtDateTime(now), status: savedStatus, note: String(note || '').trim() };
+        projectId: cfg.projectId, submittedAt: now, publishedAt: fmtDateTime(now), status: savedStatus, note: String(note || '').trim() };
       if (rt && (rt.sourceUrl || rt.resourceUrl) === sourceUrl) {
         rt.stage = 'awaiting_steps';
         rt.manual = { ...(rt.manual || {}), comment: null, translation: '', identity: null };

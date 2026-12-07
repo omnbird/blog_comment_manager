@@ -60,15 +60,16 @@
       }) };
   }
   async function settled(cfg) {
+    let settleTimedOut = false;
     await new Promise((resolve) => {
       let quiet;
       const done = () => { clearTimeout(quiet); clearTimeout(cap); observer.disconnect(); resolve(); };
       const change = () => { clearTimeout(quiet); quiet = setTimeout(done, cfg.quietMs); };
       const observer = new MutationObserver(change);
       observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
-      const cap = setTimeout(done, cfg.maxMs); change();
+      const cap = setTimeout(() => { settleTimedOut = true; done(); }, cfg.maxMs); change();
     });
-    return read(cfg);
+    return { ...read(cfg), settleTimedOut };
   }
   window.__BCM_CHECK__ = { read, settled, announce };
 })();

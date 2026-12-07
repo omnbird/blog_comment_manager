@@ -27,6 +27,8 @@ export function mergeFrameCheck({ frames, top }) {
   const links = frames.flatMap((f) => f.result.links.map((a) => ({ ...a, frameId: f.frameId, frameUrl: f.result.url })));
   // iframe 尚未加载或没有注入结果时，不把缺失的结果冒充 hidden。
   const missingFrame = frames.some((f) => (f.result.frameRefs || []).some((token) => !token || !frames.some((other) => other.result.frameToken === token)));
+  if (!links.length && frames.some((f) => f.result.ready === false || f.result.settleTimedOut))
+    throw new Error('页面或评论框架尚未加载完整，无法确认链接是否存在');
   if (!links.length && frames.some((f) => f.result.unavailable)) throw new Error('页面有登录、验证码或访问限制，无法确认链接是否存在');
   if (!links.length && missingFrame) throw new Error('部分评论框架尚未加载或无法读取，请人工展开后重查');
   return { status: links.length ? 'visible' : 'hidden', relType: relType(links.map((a) => a.rel)),

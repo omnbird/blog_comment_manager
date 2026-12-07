@@ -747,7 +747,8 @@ async function handleMessage(msg, sender) {
         await idbUpdate('published', key, (row) => row ? { ...row, backlinkCheck: row.backlinkCheck || newBacklinkCheck(attempt?.clickedAt || Date.now()) } : row);
         if (attempt && attempt.state !== 'confirmed') {
           await idbUpdate('publishAttempts', key, (current) => current?.id === attempt.id
-            ? { ...current, state: 'confirmed', result: msg.type === 'pub:markSubmitted' ? 'submitted' : msg.status || 'manual', finishedAt: Date.now() } : current);
+            ? { ...current, state: 'confirmed', clickedAt: last.submittedAt || current.clickedAt,
+              result: msg.type === 'pub:markSubmitted' ? 'submitted' : msg.status || 'manual', finishedAt: Date.now() } : current);
           getState().publishBatch = countSubmission(getState().publishBatch, attempt);
           await save('publishBatch');
         } else if (!attempt && getState().publishBatch?.active && belongsToProject(last, taskProjectId())) {

@@ -553,3 +553,23 @@ test('每日计划与已提交：多内页归同一项目，人工确认不等�
   const tomorrow=localDay(Date.now()+86400000);
   assert.equal((await sendMsg({type:'dailyPlan:get',date:tomorrow})).plan.targets[0].count,10);
 });
+test('昨天失败后重新加入，今天未开始批次的人工提交按今天计数并排24小时回查', async () => {
+  const { idbPut, idbGet } = await import('../extension/lib/idb.js');
+  const home='https://retry-date.example',url='https://retry-resource.example/post',oldTime=Date.now()-86400000;
+  await sendMsg({type:'saveProject',name:'跨日重试',targetUrl:home});
+  await idbPut('projectSkips',{projectId:home,targetUrl:home,url,status:'failed',skippedAt:oldTime});
+  await idbPut('publishAttempts',{id:'old-failed',url,projectId:home,targetUrl:home,state:'failed',mode:'manual',
+    operationId:'yesterday',clickedAt:oldTime,tabId:31,batchId:'old-batch'});
+  assert.equal((await sendMsg({type:'project:retry',targetUrl:home,url})).ok,true);
+  assert.equal((await idbGet('publishAttempts',[url,home])).state,'cancelled');
+  getState().publishRuntime={sourceUrl:url,resourceUrl:url,tabId:31,operationId:'today',stage:'awaiting_review',manual:{}};
+  const query=chrome.tabs.query;chrome.tabs.query=async()=>[{id:31,url}];
+  const before=Date.now();
+  try {
+    const r=await sendMsg({type:'pub:markSubmitted',resourceUrl:url,expectedTabId:31,expectedTargetUrl:home,expectedProjectId:home});
+    assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.snapshot.dailyPlan.done,1);
+    const row=await idbGet('published',[url,home]);
+    assert.ok(row.submittedAt>=before);assert.equal(row.backlinkCheck.nextCheckAt,row.submittedAt+86400000);
+    assert.equal((await idbGet('publishAttempts',[url,home])).clickedAt,row.submittedAt);
+  } finally {chrome.tabs.query=query;}
+});

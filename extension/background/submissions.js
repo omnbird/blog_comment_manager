@@ -18,6 +18,14 @@ export function receiptResult(frames, attempt) {
   return null;
 }
 
+/** 自动模式需要本次回显或文档切换证据；单纯点击后的静默不能证明实际提交。 */
+export function hasSubmissionResponse({ frames, top }, attempt, receipt = receiptResult(frames, attempt)) {
+  if (receipt && ['ok', 'pending'].includes(receipt.status)) return true;
+  if (attempt.pageDocumentId && top.documentId && attempt.pageDocumentId !== top.documentId) return true;
+  const submittedFrame = frames.find((f) => f.frameId === attempt.frameId);
+  return !!(attempt.documentId && submittedFrame?.documentId && attempt.documentId !== submittedFrame.documentId);
+}
+
 export class Submissions {
   constructor(publish, checks, notify) { this.publish = publish; this.checks = checks; this.notify = notify; this.monitoring = new Set(); this.armBusy = false; this.pending = new Set(); this.disposed = false; }
   track(task) { this.pending.add(task); return task.finally(()=>this.pending.delete(task)); }
@@ -156,7 +164,8 @@ export class Submissions {
           const receipt = receiptResult(result.frames, attempt);
           const quiet = result.frames.every((f) => !f.result.lastMutation || Date.now() - f.result.lastMutation >= LIMITS.submissionQuietMs);
           if (receipt?.status === 'failed') { await this.finish(attempt, 'failed', receipt.reason); return; }
-          if (Date.now() - attempt.clickedAt >= LIMITS.submissionQuietMs && quiet && result.frames.every((f) => f.result.ready && !f.result.unavailable)) {
+          if (hasSubmissionResponse(result, attempt, receipt) && Date.now() - attempt.clickedAt >= LIMITS.submissionQuietMs
+            && quiet && result.frames.every((f) => f.result.ready && !f.result.unavailable)) {
             await this.finish(attempt, 'submitted', '网页已完成回显且未发现明确错误，链接留存交给定时回查'); return;
           }
         } catch { /* 刷新期间注入可能失败，下次重新注入 */ }

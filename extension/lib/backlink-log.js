@@ -32,6 +32,13 @@ export function newBacklinkCheck(at = Date.now()) {
     scheduleVersion: 2, firstChecked: false, everVisible: false, history: [],
     retryCount: 0, nextCheckAt: at + LIMITS.backlinkFirstMs, weekChecked: false, error: '' };
 }
+/** 只有同一会话尚待确认的真实点击可决定提交时间，旧失败/取消尝试不能污染新提交。 */
+export function manualSubmissionTime(attempt, runtime, tabId, now = Date.now()) {
+  return attempt && ['submitting', 'unknown'].includes(attempt.state)
+    && attempt.operationId && attempt.operationId === runtime?.operationId && attempt.tabId === tabId
+    && Number.isFinite(attempt.clickedAt) && attempt.clickedAt > 0 && attempt.clickedAt <= now
+    ? attempt.clickedAt : now;
+}
 export function nextBacklinkCheck(check, now, automatic = false) {
   const firstAt = check.publishedAt + LIMITS.backlinkFirstMs;
   const weekAt = check.publishedAt + LIMITS.backlinkWeekMs;

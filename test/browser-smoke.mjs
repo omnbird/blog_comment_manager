@@ -123,11 +123,13 @@ try{
   if(path==='/canonical')assert.equal(found.rel_type,'nofollow');console.log('通过',path,found.status,found.rel_type);
  }
  await run('/custom','manual');
- const unknown=await prepare('/unknown');await evaluate(worker,`(async()=>{const {LIMITS}=globalThis.__testModules;LIMITS.submissionTimeoutMs=1800;})()`);
+ const unknown=await prepare('/unknown');await evaluate(worker,`(async()=>{const {LIMITS}=globalThis.__testModules;LIMITS.submissionTimeoutMs=1800;LIMITS.submissionQuietMs=100;await chrome.scripting.executeScript({target:{tabId:${unknown.tabId}},world:'MAIN',func:()=>{document.querySelector('form').onsubmit=(event)=>event.preventDefault();}});})()`);
+ const blockedPostCount=posted.length;
  const started=await rpc({type:'pub:startBatch',mode:'auto',limit:10});await rpc({type:'pub:armSubmission',batchId:started.snapshot.publishBatch.id,tabId:unknown.tabId,operationId:unknown.op});await pause(2600);
  snapshot=(await rpc({type:'getSnapshot'})).snapshot;const a=snapshot.submissionAttempts.find(a=>a.operationId===unknown.op);
  assert.equal(a.state,'unknown',JSON.stringify(a));assert.equal(snapshot.publishBatch.completed,0);assert.equal(snapshot.publishBatch.active,false);
  assert.equal(snapshot.backlinkStats.total,6);
+ assert.equal(posted.length,blockedPostCount,'静默阻止表单时没有任何提交请求，不能记已提交');
  console.log('通过 未知结果暂停，不计成功，不重复提交');
  const ui=await evaluate(panel,`({stats:document.querySelector('#backlink-stats').textContent,mode:document.querySelector('#publish-mode').value,rows:document.querySelectorAll('.check-row').length})`);
  assert.equal(ui.rows,6);console.log('通过 实际侧栏渲染',ui);
@@ -135,6 +137,7 @@ try{
  assert.equal((await rpc({type:'clearData'})).ok,true);
  await evaluate(worker,`(()=>{
   globalThis.__testModules.LIMITS.submissionTimeoutMs=45000;
+  globalThis.__testModules.LIMITS.submissionQuietMs=3000;
   globalThis.__mockAiCalls=0;
   globalThis.fetch=async(url,options)=>{
    if(!String(url).startsWith('https://openrouter.ai/'))throw new Error('测试禁止外部请求');
