@@ -42,7 +42,7 @@ test('拒绝无效、重复、跨站和非整数条数，首页可设0', () => {
   assert.deepEqual(normalizeDailyTargets([{targetUrl:home,count:0}],home),[{targetUrl:home,count:0}]);
 });
 
-test('3/3/2/2 计划按目标选词，首页品牌词过半且不跨页混用', async () => {
+test('3/3/2/2 计划按目标选词，每个目标只从自己的词组中随机选择', async () => {
   const { selectDailyAnchor, validateDailyAnchor, anchorKey } = await import('../extension/lib/daily-plan.js');
   const targets = normalizeDailyTargets([
     {targetUrl:home,count:3,anchors:[home],brandAnchors:['hint answer','hintanswer'],brandPercent:51},
@@ -55,12 +55,11 @@ test('3/3/2/2 计划按目标选词，首页品牌词过半且不跨页混用', 
     const progress = dailyProgress(project,plan(targets),records,now);
     const anchorText = selectDailyAnchor(progress,target.targetUrl);
     validateDailyAnchor(progress,target.targetUrl,anchorText);
-    assert.ok([...target.anchors,...target.brandAnchors].includes(anchorText));
+    assert.ok(target.anchors.includes(anchorText));
     records.push({...record(`https://blog.example/${records.length}`,target.targetUrl),anchorText});
   }
   const progress = dailyProgress(project,plan(targets),records,now);
   assert.equal(progress.done,10); assert.equal(progress.remaining,0);
-  assert.ok(progress.targets[0].brandDone>=2);
   assert.equal(progress.anchorCounts[anchorKey('spelling bee answers today')],2);
 });
 
@@ -89,22 +88,24 @@ test('重复生成可以选同一个词；普通评论和缺少锚文本的旧�
   assert.equal(selectDailyAnchor(dailyProgress(project,defaultDailyPlan(project,date),[],now),home),'');
 });
 
-test('拒绝无效品牌占比及非法锚文本配置，单个词可覆盖整日计划', () => {
-  for (const extra of [{brandAnchors:['brand'],brandPercent:101},
-    {brandPercent:51},
-    {anchors:['<script>']},{anchors:['x'.repeat(201)]},{anchors:'text'}])
+test('拒绝非法锚文本配置，单个词可覆盖整日计划', () => {
+  for (const extra of [{anchors:['<script>']},{anchors:['x'.repeat(201)]},{anchors:'text'}])
     assert.throws(()=>normalizeDailyTargets([{targetUrl:home,count:1,...extra}],home));
   const [row]=normalizeDailyTargets([{targetUrl:home,count:2,anchors:[' Word  One ','word one','','__proto__']}],home);
   assert.deepEqual(row.anchors,['Word One','__proto__']);
   assert.equal(normalizeDailyTargets([{targetUrl:home,count:100,anchors:['one']}],home)[0].count,100);
 });
 
-test('品牌占比不足时只选品牌；手工改成别页词或普通词须拒绝', async () => {
+test('旧品牌词合并去重，占比不再约束随机选词与校验', async () => {
   const {selectDailyAnchor,validateDailyAnchor}=await import('../extension/lib/daily-plan.js');
   const targets=normalizeDailyTargets([{targetUrl:home,count:3,anchors:[home],brandAnchors:['hint answer','hintanswer'],brandPercent:51}],home);
   const progress=dailyProgress(project,plan(targets),[],now);
-  assert.equal(selectDailyAnchor(progress,home,()=>0),'hint answer');
-  assert.throws(()=>validateDailyAnchor(progress,home,home),/占比/);
+  assert.deepEqual(targets[0].anchors,[home,'hint answer','hintanswer']);
+  assert.equal('brandPercent' in targets[0],false);
+  assert.equal('brandAnchors' in targets[0],false);
+  assert.equal(selectDailyAnchor(progress,home,()=>0),home);
+  assert.equal(selectDailyAnchor(progress,home,()=>0.99),'hintanswer');
+  assert.doesNotThrow(()=>validateDailyAnchor(progress,home,home));
   assert.throws(()=>validateDailyAnchor(progress,home,'spelling bee solver'),/允许列表/);
 });
 
@@ -132,4 +133,18 @@ test('随机选词覆盖各页自己的候选集合，重复次数不影响候�
   assert.equal(selectDailyAnchor(progress,home+'/hints',()=>0.999),'hints for spelling bee');
   assert.throws(()=>validateDailyAnchor(progress,home+'/hints','hintanswer'),/允许列表/);
   assert.throws(()=>validateDailyAnchor(progress,home,'spelling bee hints'),/允许列表/);
+});
+
+test('未重新保存的旧计划同样合并品牌词，纯品牌配置也能继续选词', async () => {
+  const {selectDailyAnchor,validateDailyAnchor}=await import('../extension/lib/daily-plan.js');
+  const legacy={targetUrl:home,count:10,anchors:['hintanswer'],brandAnchors:['HintAnswer','hint answer'],brandPercent:100};
+  const before=structuredClone(legacy);
+  const progress=dailyProgress(project,plan([legacy]),[],now);
+  assert.deepEqual(progress.targets[0].anchors,['hintanswer','hint answer']);
+  assert.equal('brandPercent' in progress.targets[0],false);
+  assert.equal(selectDailyAnchor(progress,home,()=>0),'hintanswer');
+  assert.equal(selectDailyAnchor(progress,home,()=>0.99),'hint answer');
+  assert.doesNotThrow(()=>validateDailyAnchor(progress,home,'hintanswer'));
+  assert.deepEqual(legacy,before);
+  assert.deepEqual(normalizeDailyTargets([{targetUrl:home,count:10,brandAnchors:['brand'],brandPercent:51}],home)[0].anchors,['brand']);
 });

@@ -22,13 +22,8 @@ export function normalizeDailyTargets(rows, homeUrl) {
     if (!Number.isInteger(count) || count < 0 || count > LIMITS.dailyPlanMaxCount)
       throw new Error(`每个目标页的条数必须是 0–${LIMITS.dailyPlanMaxCount} 的整数`);
     seen.add(targetUrl);
-    const anchors = normalizeAnchors(row.anchors), brandAnchors = normalizeAnchors(row.brandAnchors);
-    const brandPercent = Number(row.brandPercent || 0);
-    if (!Number.isInteger(brandPercent) || brandPercent < 0 || brandPercent > 100)
-      throw new Error('品牌词最低占比必须是 0–100 的整数');
-    const all = normalizeAnchors([...anchors, ...brandAnchors]);
-    if (brandPercent && !brandAnchors.length) throw new Error('设置品牌词占比时，请填写品牌锚文本');
-    return { targetUrl, count, ...(all.length ? { anchors, brandAnchors, brandPercent } : {}) };
+    const anchors = targetAnchors(row);
+    return { targetUrl, count, ...(anchors.length ? { anchors } : {}) };
   });
   if (!seen.has(home)) throw new Error('请保留项目首页这一行，不发布时可设为 0 条');
   if (targets.reduce((sum, row) => sum + row.count, 0) > LIMITS.dailyPlanMaxCount)
@@ -53,10 +48,8 @@ export function dailyProgress(project, plan, published, at = Date.now()) {
     const key = anchorKey(row.anchorText);
     anchorCounts[key] = (anchorCounts[key] || 0) + 1;
   }
-  const targets = plan.targets.map((r) => ({ ...r,
+  const targets = plan.targets.map((r) => ({ targetUrl: r.targetUrl, count: r.count, anchors: targetAnchors(r),
     anchorDone: unique.filter((v) => projectId(v.targetUrl) === projectId(r.targetUrl) && v.anchorText).length,
-    brandDone: unique.filter((v) => projectId(v.targetUrl) === projectId(r.targetUrl) && v.anchorText
-      && (r.brandAnchors || []).some((a) => anchorKey(a) === anchorKey(v.anchorText))).length,
     targetUrl: projectId(r.targetUrl),
     done: counts.get(projectId(r.targetUrl)) || 0, remaining: Math.max(0, r.count - (counts.get(projectId(r.targetUrl)) || 0)) }));
   const total = targets.reduce((sum, row) => sum + row.count, 0), done = unique.length;
@@ -89,28 +82,27 @@ export function normalizeAnchors(values = []) {
   });
 }
 
+/** 兼容旧配置：品牌词合并为普通候选，忽略旧占比，不修改原记录。 */
+export function targetAnchors(row) {
+  return normalizeAnchors([...normalizeAnchors(row?.anchors), ...normalizeAnchors(row?.brandAnchors)]);
+}
+
 /** 只在正文允许留链时选词；不把网址栏或资料页伪记成正文锚文本。 */
 export function selectDailyAnchor(progress, targetUrl, random = Math.random) {
   const row = progress?.targets.find((r) => r.targetUrl === projectId(targetUrl));
-  const all = normalizeAnchors([...(row?.anchors || []), ...(row?.brandAnchors || [])]);
+  const all = targetAnchors(row);
   if (!all.length) return '';
-  const brands = new Set((row.brandAnchors || []).map(anchorKey));
-  const needBrand = (row.brandDone || 0) < Math.ceil(((row.anchorDone || 0) + 1) * (row.brandPercent || 0) / 100);
-  const choices = needBrand ? all.filter((text) => brands.has(anchorKey(text))) : all;
-  if (!choices.length) throw new Error('品牌词配置无法满足最低占比，请调整每日发布设置');
-  return choices[Math.floor(random() * choices.length)];
+  return all[Math.floor(random() * all.length)];
 }
 
 /** 校验实际生成/编辑后的正文锚文本，而不是只相信生成时的选词。 */
 export function validateDailyAnchor(progress, targetUrl, text) {
   const row = progress?.targets.find((r) => r.targetUrl === projectId(targetUrl));
-  const all = [...(row?.anchors || []), ...(row?.brandAnchors || [])];
+  const all = targetAnchors(row);
   if (!all.length) return;
   const key = anchorKey(text);
   if (!all.some((a) => anchorKey(a) === key)) throw new Error('正文锚文本不在该目标页的允许列表中，请重新生成评论');
-  const brand = (row.brandAnchors || []).some((a) => anchorKey(a) === key);
-  if ((row.brandDone || 0) + Number(brand) < Math.ceil(((row.anchorDone || 0) + 1) * (row.brandPercent || 0) / 100))
-    throw new Error('当前锚文本不满足品牌词最低占比，请重新生成评论');
+
 }
 
 function decodeAnchor(value) {

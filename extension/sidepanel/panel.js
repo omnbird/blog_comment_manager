@@ -517,8 +517,6 @@ function readDailyTargets() {
   return [...$('#daily-targets').querySelectorAll('.daily-target-row')].map((row) => ({
     targetUrl: row.querySelector('[data-target-url]').value.trim(), count: Number(row.querySelector('[data-target-count]').value),
     anchors: readAnchorPicker(row.querySelector('[data-anchor-kind=anchors]')),
-    brandAnchors: readAnchorPicker(row.querySelector('[data-anchor-kind=brandAnchors]')),
-    brandPercent: Number(row.querySelector('[data-brand-percent]').value),
   }));
 }
 function renderDailyTotal() {
@@ -530,7 +528,7 @@ function anchorTags(values) {
 }
 function anchorPicker(kind, values, index) {
   const id = `anchor-${index}-${kind}`;
-  return `<div class="anchor-config anchor-picker" data-anchor-kind="${kind}"><label for="${id}">${t(kind === 'anchors' ? 'planAnchors' : 'planBrandAnchors')}</label><ul class="anchor-tags">${anchorTags(values)}</ul><div class="anchor-add"><input id="${id}" data-anchor-input type="text" maxlength="${LIMITS.dailyAnchorMaxLength}" placeholder="${esc(t('planAnchorsPlaceholder'))}"><button type="button" class="text-button" data-add-anchor>${t('planAddAnchor')}</button></div></div>`;
+  return `<div class="anchor-config anchor-picker" data-anchor-kind="${kind}"><label for="${id}">${t('planAnchors')}</label><ul class="anchor-tags">${anchorTags(values)}</ul><div class="anchor-add"><input id="${id}" data-anchor-input type="text" maxlength="${LIMITS.dailyAnchorMaxLength}" placeholder="${esc(t('planAnchorsPlaceholder'))}"><button type="button" class="text-button" data-add-anchor>${t('planAddAnchor')}</button></div></div>`;
 }
 function readAnchorPicker(group) {
   return normalizeAnchors([...group.querySelectorAll('[data-anchor-value]')].map((tag) => tag.dataset.anchorValue)
@@ -547,7 +545,7 @@ function commitAnchorPicker(group, text = group.querySelector('[data-anchor-inpu
 function renderDailyEditor() {
   $('#daily-targets').innerHTML = dailyEditor.targets.map((row, index) => {
     const home = projectId(row.targetUrl) === selectedProject().id;
-    return `<div class="daily-target-row"><label>${t(home?'homePage':'innerPage')}<input data-target-url type="url" required value="${esc(row.targetUrl)}" ${home?'readonly':''} placeholder="https://example.com/page"></label><label>${t('planCount')}<input data-target-count type="number" required min="0" max="${LIMITS.dailyPlanMaxCount}" step="1" value="${row.count}"></label>${anchorPicker('anchors',row.anchors || [],index)}${anchorPicker('brandAnchors',row.brandAnchors || [],index)}<label class="anchor-config">${t('planBrandPercent')}<input data-brand-percent type="number" min="0" max="100" step="1" required value="${row.brandPercent || 0}"></label><p class="scope-hint anchor-config">${t('planAnchorHelp')}</p>${home?'':`<button type="button" class="text-button danger" data-remove-target>${t('removeTarget')}</button>`}</div>`;
+    return `<div class="daily-target-row"><label>${t(home?'homePage':'innerPage')}<input data-target-url type="url" required value="${esc(row.targetUrl)}" ${home?'readonly':''} placeholder="https://example.com/page"></label><label>${t('planCount')}<input data-target-count type="number" required min="0" max="${LIMITS.dailyPlanMaxCount}" step="1" value="${row.count}"></label>${anchorPicker('anchors',row.anchors || [],index)}<p class="scope-hint anchor-config">${t('planAnchorHelp')}</p>${home?'':`<button type="button" class="text-button danger" data-remove-target>${t('removeTarget')}</button>`}</div>`;
   }).join('');
   renderDailyTotal();
 }

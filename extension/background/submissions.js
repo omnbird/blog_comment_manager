@@ -88,7 +88,7 @@ export class Submissions {
       const anchorText = commentAnchor(rt.manual.comment, cfg.targetUrl);
       const anchorProgress = await loadDailyProgress(cfg.projectId || cfg.targetUrl);
       const anchorTarget = anchorProgress?.targets.find((r) => r.targetUrl === cfg.targetUrl);
-      const configuredAnchor = !!(anchorTarget?.anchors?.length || anchorTarget?.brandAnchors?.length);
+      const configuredAnchor = !!anchorTarget?.anchors?.length;
       if (rt.manual.commentLinks?.found === true)
         validateDailyAnchor(anchorProgress, cfg.targetUrl, anchorText);
       const before = await readFrames(tab.id, cfg.targetUrl, rt.manual.comment || '');

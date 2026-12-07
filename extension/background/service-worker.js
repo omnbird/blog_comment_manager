@@ -410,7 +410,8 @@ async function handleMessage(msg, sender) {
       if (!project || !/^\d{4}-\d{2}-\d{2}$/.test(date) || localDay(new Date(`${date}T12:00:00`)) !== date)
         return { ok: false, error: '项目或日期无效' };
       const plan = await idbGet('dailyPlans', [id, date]) || defaultDailyPlan(project, date);
-      return { ok: true, plan, progress: dailyProgress(project, plan, await idbGetAll('published')) };
+      return { ok: true, plan: { ...plan, targets: normalizeDailyTargets(plan.targets, project.targetUrl) },
+        progress: dailyProgress(project, plan, await idbGetAll('published')) };
     }
 
     case 'dailyPlan:save': {

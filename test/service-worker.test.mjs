@@ -585,8 +585,8 @@ test('每日锚文本配置通过消息保存并回读，人工提交沿用实�
   r=await sendMsg({type:'dailyPlan:save',projectId:home,date,targets});
   assert.equal(r.ok,true,JSON.stringify(r));
   const saved=await sendMsg({type:'dailyPlan:get',date});
-  assert.deepEqual(saved.plan.targets[0].brandAnchors,['hint answer','hintanswer']);
-  assert.equal(saved.plan.targets[0].brandPercent,51);
+  assert.deepEqual(saved.plan.targets[0].anchors,[home,'hint answer','hintanswer']);
+  assert.equal('brandPercent' in saved.plan.targets[0],false);
   await sendMsg({type:'dailyPlan:selectTarget',projectId:home,targetUrl:inner,url});
   await idbPut('publishAttempts',{id:'anchor-click',url,targetUrl:inner,projectId:home,mode:'manual',state:'submitting',
     tabId:12,clickedAt:Date.now(),commentText:`<a href="${inner}\n">spelling bee answers today</a>`});
