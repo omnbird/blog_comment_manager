@@ -350,6 +350,10 @@ export class PublishAssistant {
       results = await chrome.scripting.executeScript({ ...cfg, target: { tabId } });
     }
     const frames = (results || []).filter((r) => r && r.result && r.result.ok);
+    for (const row of results || []) {
+      const errors = row.result?.ok ? row.result.diagnostics || [] : [row.result?.error].filter(Boolean);
+      if (errors.length) addLog('publish',`页面检测诊断（frame ${row.frameId || 0}）：${errors.join('；')}`,'warn');
+    }
     if (!frames.length) return null;
     const top = frames.find((r) => r.frameId === 0) || frames[0];
     const forms = [];

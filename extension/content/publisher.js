@@ -127,10 +127,11 @@
   /** 有限读取公开评论样例，不翻页、不展开、不操作评论入口。 */
   function commentExamples(selectors, pageUrl, limits) {
     const seen = new Set(), samples = [];
+    const itemSelector = (selectors.commentItem || []).join(',');
+    if (!itemSelector) return samples;
     const excluded = (selectors.commentReviewExclude || []).join(',');
     for (const body of qa((selectors.commentBody || []).join(',')).slice(0, limits.commentLinkBodyLimit)) {
       if (!visible(body) || (excluded && body.closest(excluded))) continue;
-      const itemSelector = (selectors.commentItem || []).join(',');
       const item = body.closest(itemSelector);
       if (!item || seen.has(item)) continue;
       seen.add(item);
@@ -191,7 +192,12 @@
     pageSelectors = selectors;
     try {
       const title = (document.querySelector('title')?.textContent || document.title || '').trim();
-      const article = articleContext(selectors,cfg?.limits || {});
+      // 辅助证据失败只降级为未知，不能使已存在的表单一起消失。
+      const diagnostics = [];
+      const optional = (name,read,fallback) => {
+        try { return read(); } catch(e) { diagnostics.push(`${name}: ${String(e?.message || e)}`);return fallback; }
+      };
+      const article = optional('article',()=>articleContext(selectors,cfg?.limits || {}),{excerpt:'',articleVerified:false,articleUrl:''});
 
       const captchaSel = selectors.captcha || [];
       const hasCaptcha = captchaSel.some((s) => q(s));
@@ -237,7 +243,9 @@
       }
       forms.sort((a, b) => (b.visible ? 1 : 0) - (a.visible ? 1 : 0));
 
-      return { ok: true, url: location.href, title, ...article, forms: forms.slice(0, 3), hasCaptcha, loginRequired, commentLinks: commentLinkEvidence(selectors, cfg?.pageUrl, cfg?.limits || {}), commentExamples: commentExamples(selectors,cfg?.pageUrl,cfg?.limits || {}) };
+      const commentLinks = optional('commentLinks',()=>commentLinkEvidence(selectors,cfg?.pageUrl,cfg?.limits || {}),{found:false});
+      const examples = optional('commentExamples',()=>commentExamples(selectors,cfg?.pageUrl,cfg?.limits || {}),[]);
+      return { ok: true, url: location.href, title, ...article, forms: forms.slice(0, 3), hasCaptcha, loginRequired, commentLinks, commentExamples:examples, diagnostics };
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
     }
