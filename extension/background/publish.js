@@ -496,7 +496,7 @@ export class PublishAssistant {
         throw new Error('资料页无需生成摘要或评论，请直接填写网址');
       }
       if (['summarize','genComment','fill'].includes(step)) requireCommentReview(m);
-      if (['summarize','genComment','fill'].includes(step)) requireArticleContext(m);
+      if (['summarize','genComment'].includes(step)) requireArticleContext(m);
       if (step === 'checkForm') {
         rt.manual = { ...m, form: null, formValidated: false };
         await begin('asstCheckingForm');
@@ -549,7 +549,6 @@ export class PublishAssistant {
           ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), ...articleFields(m,d),
           form, formValidated: true, formKind: candidate.kind, frameId,
           candidateId: candidate.candidateId, documentId: candidate.documentId };
-        requireArticleContext(rt.manual);
         await this.reviewComments(rt,cfg,d.commentExamples || [],signal);
         await this.prepareIdentity(rt, cfg, signal);
         rt.uiStatus = { key: 'asstFormDone' };
@@ -619,7 +618,7 @@ export class PublishAssistant {
         addLog('publish', `表单已填入（正文:${f.filled.comment ? '✓' : '✗'} 昵称:${f.filled.author ? '✓' : '✗'} 邮箱:${f.filled.email ? '✓' : '✗'} 网址:${f.filled.website ? '✓' : '✗'}）`, 'info', url);
         // fill 成功后进入待确认阶段：面板允许人工记账/跳过，绝不由插件代点提交
         rt.stage = 'awaiting_review';
-        rt.uiStatus = { key: 'asstReady' };
+        rt.uiStatus = { key: m.formKind !== 'profile' && m.articleVerified === false ? 'identityFilledManualComment' : 'asstReady' };
       }
       check();
       await verifyPage();

@@ -73,6 +73,8 @@ export class Submissions {
       const tab = await this.publish.activeTab();
       if (!rt || !tab || tab.id !== msg.tabId || rt.tabId !== tab.id || rt.stage !== 'awaiting_review'
         || rt.operationId !== msg.operationId || !rt.manual?.formValidated || tab.url !== rt.resourceUrl) throw new Error('当前页面或表单未就绪，请重新准备');
+      if (rt.manual.formKind !== 'profile' && rt.manual.articleVerified === false)
+        throw new Error('本条需要自行填写评论，请在网页手动提交后确认，不启用自动提交或接续监听');
       const url = pageUrl(rt.sourceUrl || rt.resourceUrl), key = [url, cfg.targetUrl];
       if ((await idbGetAll('publishAttempts')).some((a) => a.state === 'submitting')) throw new Error('上一条仍在提交，请等待结果');
       const previous = await idbGet('publishAttempts', key);

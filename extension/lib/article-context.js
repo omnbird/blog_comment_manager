@@ -8,5 +8,5 @@ export function articleFields(previous, data) {
 
 export function requireArticleContext(manual) {
   if (manual.formKind !== 'profile' && (manual.articleVerified !== true || !manual.excerpt?.trim()))
-    throw Object.assign(new Error('未读取到原文章正文，已停止生成。请打开原文并保持标签页，再回到评论页重试；不能用评论区代替文章。'),{code:'article_unavailable'});
+    throw Object.assign(new Error('未读取到原文章正文，不能由 AI 生成评论。可先填写身份信息，再自行填写评论；也可打开原文后重试。'),{code:'article_unavailable'});
 }

@@ -61,6 +61,7 @@ export const MESSAGES = {
   dailyPlanSaved: {zh:'已自动保存，可安全重载插件。',en:'Saved. It is safe to reload the extension.'},
   dailyPlanUnsaved: {zh:'尚未保存：{reason}',en:'Not saved: {reason}'},
   articleSourceLink: {zh:'打开原文并保留标签页，然后返回此评论页重新检测',en:'Open the original article, keep its tab open, then return here and retry detection'},
+  identityFilledManualComment: {zh:'未读取到原文，已准备身份信息。请在网页自行填写评论并提交，再点“已提交，下一条”。',en:'Original article unavailable. Identity fields are prepared. Write and submit your comment on the page, then click Submitted, next.'},
   dailyPlanHelp: { zh: '按日期设置数量和锚文本。未设置的日期沿用此前最近配置；首次默认首页 10 条。每日进度独立，未完成额度不累加。', en: 'Set counts and anchors by date. Unconfigured dates use the latest earlier plan, or 10 home-page submissions initially. Daily progress is separate; unused quotas do not carry over.' },
   backToWorkspace: { zh: '返回工作台', en: 'Back to workspace' },
   planDate: { zh: '日期', en: 'Date' },

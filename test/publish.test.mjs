@@ -606,6 +606,25 @@ test('旧会话只有评论区文字时不得生成正文或请求身份',async(
   assert.equal(rt.manual.summary,null);assert.equal(rt.manual.comment,null);
 });
 
+test('缺少原文仍可填写昵称邮箱网址，不向网页写入评论正文',async()=>{
+  const st=getState(),a=assistant(),get=chrome.tabs.get;
+  activeTabUrl='https://manual-comment.example/post';
+  const targetUrl='https://target.example',identity={name:'Brand',email:'brand@example.com',website:targetUrl};
+  st.assistantTask={targetUrl};
+  const rt={tabId:1,resourceUrl:activeTabUrl,manual:{formValidated:true,formKind:'blog_comment',articleVerified:false,
+    commentReview:{status:'brand_found'},form:{comment:'#comment',author:'#author',email:'#email',url:'#url'},comment:null,
+    identity,identityTarget:targetUrl,identityResource:activeTabUrl}};
+  st.publishRuntime=rt;a.bind=async()=>rt;
+  chrome.tabs.get=async()=>({id:1,url:activeTabUrl});
+  let args;
+  a.frameCall=async(_tab,_frame,fn,arg)=>{assert.equal(fn,'fill');args=arg;return {ok:true,filled:{comment:false,author:true,email:true,website:true}};};
+  try {
+    assert.equal((await a.onStep('fill',1,'manual-body',activeTabUrl)).ok,true);
+    assert.equal(args.comment,null);assert.deepEqual(args.identity,identity);
+    assert.equal(rt.stage,'awaiting_review');assert.equal(rt.uiStatus.key,'identityFilledManualComment');
+  }finally{chrome.tabs.get=get;}
+});
+
 test('重新检查评论外链证据变化时清除旧草稿，摘要继续复用', async () => {
   activeTabUrl = 'https://policy.example/article';
   const rt = { tabId: 1, resourceUrl: activeTabUrl, manual: {

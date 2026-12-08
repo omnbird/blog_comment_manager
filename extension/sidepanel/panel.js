@@ -427,9 +427,10 @@ async function prepareResource(s,onlyStep=null) {
     const steps = missingPublishSteps(s.manual, onlyStep);
     for (let index = 0; index < steps.length; index++) {
       let step = steps[index];
-      if (step === 'fill' && s.manual.formKind !== 'profile' && !s.manual.comment) { steps.splice(index, 0, 'genComment'); step = 'genComment'; }
+      if (step === 'fill' && s.manual.formKind !== 'profile' && !s.manual.manualCommentOnly && !s.manual.comment) { steps.splice(index, 0, 'genComment'); step = 'genComment'; }
       if (!live(s)) return;
       if (s.manual.formKind === 'profile' && ['summarize', 'genComment'].includes(step)) continue;
+      if (s.manual.manualCommentOnly && ['summarize','genComment'].includes(step) && !onlyStep) continue;
       s.status=t(({checkForm:'asstCheckingForm',summarize:'asstSummarizing',genComment:'asstGenerating',detectForm:'asstDetecting',fill:'asstFilling'})[step]);
       renderWorkspace();
       const response=await rpc({type:'pub:step',step,expectedTabId:s.tabId,expectedUrl:s.pageUrl,
@@ -438,7 +439,7 @@ async function prepareResource(s,onlyStep=null) {
       await rpc({type:'getSnapshot'},{signal:s.controller.signal});
       if (!live(s)) return;
     }
-    if (live(s)) s.status=t(onlyStep && onlyStep!=='fill'?'stepFinished':'preparedForReview');
+    if (live(s)) s.status=t(s.manual.manualCommentOnly ? 'identityFilledManualComment' : onlyStep && onlyStep!=='fill'?'stepFinished':'preparedForReview');
   } catch(e) {
     if (live(s)) {
       if (e.code === 'page_changed') { s.manual = {}; s.dirty = false; s.lastComment = ''; setCommentEditor(''); }
@@ -449,6 +450,7 @@ async function prepareResource(s,onlyStep=null) {
   if (live(s) && !s.error && (!onlyStep || onlyStep === 'fill')) await armSubmission(s);
 }
 async function armSubmission(s) {
+  if (s.manual.manualCommentOnly) { if(localBatchId){localBatchId='';await rpc({type:'pub:stopBatch'}).catch(()=>{});}return; }
   if (!live(s) || view !== 'workspace' || !localBatchId || snapshot.publishBatch?.id !== localBatchId || !snapshot.publishBatch.active) return;
   try {
     s.status = t(snapshot.publishBatch.mode === 'auto' ? 'submissionWaiting' : 'submissionArmed'); renderWorkspace();
