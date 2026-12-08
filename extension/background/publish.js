@@ -1,5 +1,6 @@
 import { bodyLinkEnabled } from '../lib/workflow.js';
 import { buildCommentReview, requireCommentReview } from '../lib/comment-review.js';
+import { articleFields, requireArticleContext } from '../lib/article-context.js';
 /**
  * 发布助手：侧栏显式调度当前资源，按每日计划选目标页面，不运行后台发布循环。
  * 项目身份为 assistantTask.projectId，本条实际推广地址为 targetUrl；旧任务仍兼容。
@@ -213,7 +214,7 @@ export class PublishAssistant {
     if (!d) {
       rt.uiStatus = { text: '无法注入页面脚本（可能被反爬拦截），可尝试手动复制评论粘贴' };
     } else {
-      rt.manual = { ...rt.manual, title: d.title || rt.manual.title, excerpt: d.excerpt, frameId: (d.forms[0] && d.forms[0].frameId) || 0 };
+      rt.manual = { ...rt.manual, ...articleFields(rt.manual,d), frameId: (d.forms[0] && d.forms[0].frameId) || 0 };
       if (d.hasCaptcha) {
         await this.markCaptcha(tab.url);
         rt.uiStatus = { key: 'asstCaptcha' };
@@ -339,7 +340,7 @@ export class PublishAssistant {
     const cfg = {
       injectImmediately: true,
       func: (c) => window.__BCM_PUB__ && window.__BCM_PUB__.detect(c),
-      args: [{ selectors: PUBLISH_SELECTORS, limits: { commentExpandSettleMs: LIMITS.commentExpandSettleMs, commentLinkBodyLimit: LIMITS.commentLinkBodyLimit, commentLinkAnchorLimit: LIMITS.commentLinkAnchorLimit, commentExampleLimit:LIMITS.commentExampleLimit, commentExampleTextLimit:LIMITS.commentExampleTextLimit, commentExampleLinkLimit:LIMITS.commentExampleLinkLimit, commentReviewAgeDays:LIMITS.commentReviewAgeDays }, pageUrl: getState().publishRuntime?.resourceUrl || '' }],
+      args: [{ selectors: PUBLISH_SELECTORS, limits: { articleMinTextLength:LIMITS.articleMinTextLength,articleExcerptLimit:LIMITS.articleExcerptLimit,commentExpandSettleMs: LIMITS.commentExpandSettleMs, commentLinkBodyLimit: LIMITS.commentLinkBodyLimit, commentLinkAnchorLimit: LIMITS.commentLinkAnchorLimit, commentExampleLimit:LIMITS.commentExampleLimit, commentExampleTextLimit:LIMITS.commentExampleTextLimit, commentExampleLinkLimit:LIMITS.commentExampleLinkLimit, commentReviewAgeDays:LIMITS.commentReviewAgeDays }, pageUrl: '' }],
     };
     let results;
     try {
@@ -360,6 +361,9 @@ export class PublishAssistant {
       ok: true,
       title: top.result.title,
       excerpt: top.result.excerpt,
+      articleVerified: top.result.articleVerified === true,
+      articleUrl: top.result.articleUrl || '',
+      articleDocumentId: top.documentId || '',
       forms: forms.slice(0, 3),
       hasCaptcha: frames.some((r) => r.result.hasCaptcha),
       loginRequired: frames.some((r) => r.result.loginRequired),
@@ -375,12 +379,27 @@ export class PublishAssistant {
   }
 
   async preflightForm(tabId, signal) {
-    const data = await abortable(this.detectAll(tabId), signal);
+    let data = await abortable(this.detectAll(tabId), signal);
     if (data?.loginRequired) await this.markLoginRequired(getState().publishRuntime?.sourceUrl || getState().publishRuntime?.resourceUrl);
     const candidate = data?.forms?.find((form) => form.visible === true);
     if (!candidate) throw Object.assign(new Error('暂未识别到可填写的评论区。若网页已显示输入框，请重试检测；尚未展开时先点击 Comment / Reply。本次检测未调用 AI。'), { code: 'form_unavailable' });
     const located = await abortable(this.frameCall(tabId, candidate.frameId, 'markCandidate', candidate.candidateId, candidate.documentId), signal);
     if (!located?.ok) throw Object.assign(new Error(located?.error || '评论框尚未展开或不可填写，请先在网页展开后重试'), { code: 'form_unavailable' });
+    if (!data.articleVerified && data.articleUrl) {
+      // 只读用户已打开的明确原文，不自动导航、开页或处理登录验证。
+      const tabs = await chrome.tabs.query({});
+      const original = tabs.find((tab) => tab.id !== tabId && tab.url?.split('#')[0] === data.articleUrl.split('#')[0] && !tab.pendingUrl);
+      if (original) {
+        try {
+          await this.injectAll(original.id);
+          const article = await abortable(this.detectAll(original.id),signal);
+          const current = await abortable(this.pageState(original.id),signal);
+          if (article?.articleVerified && article.articleDocumentId && current.documentId === article.articleDocumentId
+            && !current.pendingUrl && current.url?.split('#')[0] === data.articleUrl.split('#')[0] && !article.hasCaptcha && !article.loginRequired)
+            data = {...data,title:article.title,excerpt:article.excerpt,articleVerified:true};
+        } catch (e) { if (signal?.aborted) throw e; }
+      }
+    }
     return { data, candidate };
   }
 
@@ -473,6 +492,7 @@ export class PublishAssistant {
         throw new Error('资料页无需生成摘要或评论，请直接填写网址');
       }
       if (['summarize','genComment','fill'].includes(step)) requireCommentReview(m);
+      if (['summarize','genComment','fill'].includes(step)) requireArticleContext(m);
       if (step === 'checkForm') {
         rt.manual = { ...m, form: null, formValidated: false };
         await begin('asstCheckingForm');
@@ -482,7 +502,7 @@ export class PublishAssistant {
         check();
         const commentPolicy = bodyLinkEnabled({ ...m, commentLinks }) ? 'linked' : 'plain';
         rt.manual = { ...m, commentLinks, commentPolicy,
-          ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), title: data.title || m.title, excerpt: data.excerpt || '', form: null,
+          ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), ...articleFields(m,data), form: null,
           formValidated: false, formKind: candidate.kind, frameId: candidate.frameId,
           candidateId: candidate.candidateId, documentId: candidate.documentId };
         rt.uiStatus = { key: 'asstCandidateLocated' };
@@ -522,9 +542,10 @@ export class PublishAssistant {
         form.linkMethod = candidate.kind === 'profile' ? 'website_field' : linked ? 'comment_body' : valid.hasWebsite ? 'website_field' : 'plain_text';
         const commentPolicy = linked ? 'linked' : 'plain';
         rt.manual = { ...m, commentLinks, commentPolicy,
-          ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), title: d.title || m.title, excerpt: d.excerpt || m.excerpt,
+          ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), ...articleFields(m,d),
           form, formValidated: true, formKind: candidate.kind, frameId,
           candidateId: candidate.candidateId, documentId: candidate.documentId };
+        requireArticleContext(rt.manual);
         await this.reviewComments(rt,cfg,d.commentExamples || [],signal);
         await this.prepareIdentity(rt, cfg, signal);
         rt.uiStatus = { key: 'asstFormDone' };
@@ -606,7 +627,10 @@ export class PublishAssistant {
       addLog('publish', `步骤执行失败：${e.message}`, 'error', tab.url);
       const rt = getState().publishRuntime;
       if (e.code === 'page_changed' && rt?.operationId === operationId) getState().publishRuntime = null;
-      else if (rt && rt.resourceUrl === tab.url) rt.uiStatus = { text: `步骤失败：${e.message}` }; // 面板直显，可直接再点一次该步骤重试
+      else if (rt && rt.resourceUrl === tab.url) {
+        if (e.code === 'article_unavailable') rt.manual = {...rt.manual,articleVerified:false,excerpt:'',summary:null,sumTitle:null,comment:null,translation:'',anchorText:'',promotionAllowed:false};
+        rt.uiStatus = { text: `步骤失败：${e.message}` };
+      }
       await this.notify(['publishRuntime', 'logs']);
       return { ok: false, code: e.code, error: e.message };
     } finally {

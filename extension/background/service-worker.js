@@ -176,6 +176,7 @@ async function snapshot() {
               bodyLinkAvailable: m.formKind !== 'profile' && m.commentLinks?.found === true,
               includeBodyLink: m.formKind !== 'profile' && m.commentLinks?.found === true && m.includeBodyLink === true,
               ...(m.commentReview ? {commentReview:m.commentReview} : {}),
+              ...(m.articleUrl ? {articleUrl:m.articleUrl} : {}),
               name: id.name || '', email: id.email || '',
             };
           })(),

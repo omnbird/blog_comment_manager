@@ -8,7 +8,7 @@ import { missingPublishSteps } from '../lib/workflow.js';
 import { LIMITS } from '../lib/config.js';
 import { projectId } from '../lib/projects.js';
 import { pageUrl, siteQuery } from '../lib/backlink-log.js';
-import { localDay, normalizeAnchors } from '../lib/daily-plan.js';
+import { localDay, normalizeAnchors, normalizeDailyTargets } from '../lib/daily-plan.js';
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
@@ -18,6 +18,7 @@ let transitionBusy = false, editingProjectId = '', projectSaving = false;
 let scheduledData = null, scheduledLoading = false, scheduledLimit = 60;
 let dailyEditor = null, dailyRequest = 0, dailySaving = false, checkLimit = 60;
 let dailyReturnView = 'workspace';
+let dailySaveQueue = Promise.resolve(), dailySaveTimer = null, dailySaveRevision = 0, dailySavePending = 0;
 let libraryLimit = 60, historyLimit = 60, activeTab = null, currentLanguage = '';
 let projectSwitch = 0, queueRequest = 0, annotationUrl = '', annotationsSaving = false;
 let localBatchId = '', batchStarting = false;
@@ -207,6 +208,11 @@ function renderWorkspace() {
   $('#resource-status').classList.toggle('error', !!s.error);
   $('#prepare').textContent = s.manual?.comment ? t('regenerateAndFill') : t('draftAndFill');
   const locked = submitting() || currentAttempt()?.state === 'confirmed';
+  const originalUrl = s.manual?.articleUrl;
+  let safeOriginal = '';
+  try { const u = new URL(originalUrl);if(/^https?:$/.test(u.protocol) && !u.username && !u.password)safeOriginal=u.href; } catch {}
+  $('#article-source-hint').hidden = !safeOriginal;
+  $('#article-source-link').href = safeOriginal || '#';
   renderCommentReview(s,locked);
   $('#prepare').disabled = s.busy || transitionBusy || locked;
   $('#body-link-option').hidden = !s.manual?.bodyLinkAvailable;
@@ -534,9 +540,11 @@ async function loadDailyEditor(date = localDay()) {
   try {
     const response = await rpc({type:'dailyPlan:get',date});
     if (request !== dailyRequest || id !== ownerId() || view !== 'daily') return;
-    dailyEditor = { ...response.plan, done: response.progress.done, otherDone: response.progress.otherDone };
+    dailyEditor = { ...response.plan, done: response.progress.done, otherDone: response.progress.otherDone,
+      savedSignature:JSON.stringify(normalizeDailyTargets(response.plan.targets,id)) };
     $('#daily-date').value = date;
     renderDailyEditor();
+    $('#daily-save-status').textContent = t('dailyPlanLoaded');
   } catch (e) { toast(e.message, true); }
   finally { if (request === dailyRequest) { $('#save-daily-plan').disabled = dailySaving || !dailyEditor; $('#add-daily-target').disabled = !dailyEditor; } }
 }
@@ -567,6 +575,7 @@ function commitAnchorPicker(group, text = group.querySelector('[data-anchor-inpu
     const values = normalizeAnchors([...group.querySelectorAll('[data-anchor-value]')].map((tag) => tag.dataset.anchorValue).concat(text.split(/\r?\n/)));
     group.querySelector('.anchor-tags').innerHTML = anchorTags(values);
     input.value = ''; input.focus();
+    scheduleDailyPlanSave(true);
   } catch(e) { toast(e.message,true); input.focus(); }
 }
 function renderDailyEditor() {
@@ -588,13 +597,37 @@ async function openDailySettings(returnView = 'workspace') {
 }
 async function saveDailyPlan(event) {
   event.preventDefault();
-  if (dailySaving || !dailyEditor) return;
-  dailySaving = true; $('#save-daily-plan').disabled = true;
+  try { await persistDailyPlan(true); await loadQueue(); }
+  catch(e) { toast(e.message,true); }
+}
+function scheduleDailyPlanSave(immediate = false) {
+  clearTimeout(dailySaveTimer);
+  dailySaveRevision++;
+  if (immediate) { void persistDailyPlan().catch(()=>{});return; }
+  $('#daily-save-status').textContent = t('dailyPlanSaving');
+  dailySaveTimer = setTimeout(()=>{void persistDailyPlan().catch(()=>{});},LIMITS.dailyPlanAutosaveMs);
+}
+async function persistDailyPlan(showSaved = false) {
+  clearTimeout(dailySaveTimer);
+  if (!dailyEditor) return;
+  const editor = dailyEditor;
+  let targets;
+  try { targets = normalizeDailyTargets(readDailyTargets(),editor.projectId); }
+  catch(e) { $('#daily-save-status').textContent=t('dailyPlanUnsaved',{reason:e.message});throw e; }
+  const signature=JSON.stringify(targets);
+  if(signature===editor.savedSignature && dailySavePending===0){$('#daily-save-status').textContent=t('dailyPlanSaved');if(showSaved)toast(t('saved'));return;}
+  const revision = ++dailySaveRevision;
+  dailySavePending++;dailySaving=true;$('#save-daily-plan').disabled=true;
+  $('#daily-save-status').textContent=t('dailyPlanSaving');
+  const pending=dailySaveQueue.then(()=>rpc({type:'dailyPlan:save',projectId:editor.projectId,date:editor.date,targets}));
+  dailySaveQueue=pending.catch(()=>{});
   try {
-    await rpc({type:'dailyPlan:save',projectId:dailyEditor.projectId,date:dailyEditor.date,targets:readDailyTargets()});
-    toast(t('saved')); await loadDailyEditor(dailyEditor.date); await loadQueue();
-  } catch (e) { toast(e.message, true); }
-  finally { dailySaving = false; $('#save-daily-plan').disabled = false; }
+    await pending;
+    editor.savedSignature=signature;
+    if(editor===dailyEditor && revision===dailySaveRevision) $('#daily-save-status').textContent=t('dailyPlanSaved');
+    if(showSaved)toast(t('saved'));
+  }catch(e){if(editor===dailyEditor && revision===dailySaveRevision)$('#daily-save-status').textContent=t('dailyPlanUnsaved',{reason:e.message});throw e;}
+  finally {dailySavePending--;dailySaving=dailySavePending>0;$('#save-daily-plan').disabled=dailySaving || !dailyEditor;}
 }
 async function saveProject(event) {
   event.preventDefault();if(projectSaving)return;projectSaving=true;$('#save-project').disabled=true;
@@ -698,16 +731,16 @@ function bind() {
   };
 
   $('#daily-plan-button').onclick = () => openDailySettings();
-  $('#daily-back').onclick = () => { if (dailyReturnView === 'projects') { void showProjectList(); } else { navigate('workspace'); void loadQueue().catch((e) => toast(e.message,true)); } };
-  $('#daily-date').onchange = () => { void loadDailyEditor($('#daily-date').value); };
+  $('#daily-back').onclick = async () => { try {await persistDailyPlan();if (dailyReturnView === 'projects') { await showProjectList(); } else { navigate('workspace'); await loadQueue(); }}catch(e){toast(e.message,true);} };
+  $('#daily-date').onchange = async () => { const date=$('#daily-date').value;try{await persistDailyPlan();await loadDailyEditor(date);}catch(e){$('#daily-date').value=dailyEditor?.date || '';toast(e.message,true);} };
   $('#daily-plan-form').onsubmit = saveDailyPlan;
-  $('#daily-targets').oninput = renderDailyTotal;
+  $('#daily-targets').oninput = () => {renderDailyTotal();scheduleDailyPlanSave();};
   $('#daily-targets').onclick = (event) => {
     const add = event.target.closest('[data-add-anchor]'), remove = event.target.closest('[data-remove-anchor]');
     if (add) { commitAnchorPicker(add.closest('[data-anchor-kind]')); return; }
-    if (remove) { const group=remove.closest('[data-anchor-kind]'); remove.closest('[data-anchor-value]').remove(); group.querySelector('[data-anchor-input]').focus(); return; }
+    if (remove) { const group=remove.closest('[data-anchor-kind]'); remove.closest('[data-anchor-value]').remove(); group.querySelector('[data-anchor-input]').focus(); scheduleDailyPlanSave(true);return; }
     const button = event.target.closest('[data-remove-target]');
-    if (button) { button.closest('.daily-target-row').remove(); renderDailyTotal(); }
+    if (button) { button.closest('.daily-target-row').remove(); renderDailyTotal(); scheduleDailyPlanSave(true); }
   };
   $('#daily-targets').onkeydown = (event) => {
     if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229 && event.target.matches('[data-anchor-input]')) {
@@ -747,7 +780,7 @@ function bind() {
       else {await rpc({type:'backlink:note',url:row.dataset.url,targetUrl:row.dataset.target,note:row.querySelector('input').value});toast(t('saved'));}
     }catch(err){toast(err.message,true);}finally{b.disabled=false;}
   };
-  $('#navigation').addEventListener('click',(e)=>{const b=e.target.closest('[data-view]');if(b){if(b.dataset.view==='projects')void showProjectList();else navigate(b.dataset.view);}});
+  $('#navigation').addEventListener('click',async(e)=>{const b=e.target.closest('[data-view]');if(!b)return;try{if(view==='daily')await persistDailyPlan();if(b.dataset.view==='projects')await showProjectList();else navigate(b.dataset.view);}catch(err){toast(err.message,true);}});
   document.querySelectorAll('[data-go]').forEach((b)=>b.addEventListener('click',()=>navigate(b.dataset.go)));
   document.querySelectorAll('[data-close]').forEach((b)=>b.addEventListener('click',()=>$('#'+b.dataset.close).close()));
   $('#switch-project').onclick=()=>{void showProjectList();};
@@ -825,7 +858,7 @@ function bind() {
   $('#add-current-resource').onclick=async()=>{try{await rpc({type:'pub:addResource',domain:$('#manual-domain').value.trim()});toast(t('saved'));navigate('library');}catch(e){toast(e.message,true);}};
   $('#show-history').onclick=()=>{historyLimit=60;renderHistory();$('#history-dialog').showModal();};$('#more-history').onclick=()=>{historyLimit+=60;renderHistory();};
   $('#history-list').onclick=async(e)=>{const b=e.target.closest('[data-retry]');if(!b)return;try{await rpc({type:'project:retry',targetUrl:b.dataset.retryTarget,url:b.dataset.retry});await loadQueue();}catch(err){toast(err.message,true);}};
-  $('#settings').onclick=()=>chrome.runtime.openOptionsPage();$('#activity').onclick=()=>$('#logs-dialog').showModal();$('#reload').onclick=()=>chrome.runtime.reload();
+  $('#settings').onclick=()=>chrome.runtime.openOptionsPage();$('#activity').onclick=()=>$('#logs-dialog').showModal();$('#reload').onclick=async()=>{try{if(view==='daily')await persistDailyPlan();await dailySaveQueue;chrome.runtime.reload();}catch(e){toast(e.message,true);}};
   $('#copy-logs').onclick=()=>navigator.clipboard.writeText(snapshot.logs.map((r)=>`${fmtTime(r.t)} [${r.src}] ${r.msg}`).join('\n')).then(()=>toast(t('copied')));
   $('#clear-logs').onclick=()=>rpc({type:'clearLogs'}).catch((e)=>toast(e.message,true));$('#log-enabled').onchange=()=>rpc({type:'setSettings',patch:{logEnabled:$('#log-enabled').checked}}).catch((e)=>toast(e.message,true));
   $('#language').onchange=()=>rpc({type:'setSettings',patch:{language:$('#language').value}}).then(()=>renderLibrary()).catch((e)=>toast(e.message,true));

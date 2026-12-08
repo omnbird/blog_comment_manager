@@ -677,3 +677,45 @@ test('正文链接开关要求页面匹配与评论证据，清除旧草稿并�
   assert.equal(rt.manual.includeBodyLink,true);
   await idbClear('publishAttempts');st.publishRuntime=null;
 });
+
+test('每日锚文本保存后重载小状态仍从 IDB 恢复，次日沿用并保持内页词组',async()=>{
+  const {localDay}=await import('../extension/lib/daily-plan.js');
+  const {load}=await import('../extension/lib/storage.js');
+  const home='https://anchor-reload.example',inner=home+'/hints',date=localDay();
+  await sendMsg({type:'saveProject',name:'重载词组',targetUrl:home});
+  const targets=[{targetUrl:home,count:3,anchors:['Home Brand','Other Brand']},{targetUrl:inner,count:2,anchors:['Inner Anchor']}];
+  assert.equal((await sendMsg({type:'dailyPlan:save',projectId:home,date,targets})).ok,true);
+  const st=getState();st.loaded=false;st.assistantTask={};st.publishRuntime=null;
+  await load();
+  assert.deepEqual((await sendMsg({type:'dailyPlan:get',date})).plan.targets,targets);
+  const tomorrow=localDay(Date.now()+86400000);
+  assert.deepEqual((await sendMsg({type:'dailyPlan:get',date:tomorrow})).plan.targets,targets);
+});
+
+test('删除资源真实移除全部来源归档，重新读取和重载后仍不存在，历史和同域其他页保留',async()=>{
+  const {idbPut,idbGet}=await import('../extension/lib/idb.js');
+  const {load}=await import('../extension/lib/storage.js');
+  const home='https://delete-proof-project.example',url='https://delete-proof-resource.example/post',other=url+'/other';
+  await sendMsg({type:'saveProject',name:'删除检查',targetUrl:home});
+  for(const store of ['analysis','backlinks'])await idbPutAll(store,[
+    {targetDomain:'peer-one.example',url,status:'ready'},
+    {targetDomain:'peer-two.example',url,status:'ready'},
+    {targetDomain:'peer-one.example',url:other,status:'ready'},
+  ]);
+  await idbPut('published',{url,targetUrl:home,projectId:home,submittedAt:Date.now(),status:'submitted'});
+  await idbPut('publishAttempts',{url,targetUrl:home,state:'submitting'});
+  assert.equal((await sendMsg({type:'deleteLibraryResource',url})).ok,false);
+  assert.ok(await idbGet('analysis',['peer-one.example',url]));
+  await idbPut('publishAttempts',{url,targetUrl:home,state:'confirmed'});
+  const removed=await sendMsg({type:'deleteLibraryResource',url});assert.equal(removed.ok,true);
+  for(const store of ['analysis','backlinks']){
+    assert.equal((await idbGetAll(store)).some((r)=>r.url===url),false);
+    assert.ok(await idbGet(store,['peer-one.example',other]));
+  }
+  assert.equal((await sendMsg({type:'getLibraryResources'})).resources.some((r)=>r.url===url),false);
+  const st=getState();st.loaded=false;await load();
+  const refreshed=await sendMsg({type:'getSnapshot'});
+  assert.equal(refreshed.snapshot.resources.some((r)=>r.url===url),false);
+  assert.equal(refreshed.snapshot.dailyPlan.done,1);
+  assert.ok(await idbGet('published',[url,home]));assert.ok(await idbGet('publishAttempts',[url,home]));
+});

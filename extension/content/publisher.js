@@ -166,14 +166,32 @@
 
   // ---------- detect：采集表单候选与页面信息 ----------
 
+  /** 文章只从明确正文容器读取，绝不把整页评论当原文。 */
+  function articleContext(selectors, limits) {
+    const commentOnly = /(^|\.)blogger\.com$/i.test(location.hostname) && /^\/comment\//.test(location.pathname);
+    let excerpt = '';
+    if (!commentOnly) {
+      for (const selector of selectors.articleBody || []) {
+        const candidate = q(selector);
+        if (!candidate || candidate.closest((selectors.articleExclude || []).join(','))) continue;
+        const copy = candidate.cloneNode(true);
+        qa((selectors.articleExclude || []).join(','),copy).forEach((node)=>node.remove());
+        const text = (copy.textContent || '').replace(/\s+/g,' ').trim();
+        if (text.length >= limits.articleMinTextLength) { excerpt=text.slice(0,limits.articleExcerptLimit);break; }
+      }
+    }
+    const links = [...new Set((selectors.originalArticleLink || []).flatMap((selector)=>qa(selector))
+      .filter((a)=>!a.closest((selectors.commentBody || []).join(',')) && !a.closest((selectors.commentLinkExclude || []).join(',')))
+      .map((a)=>{try{const u=new URL(a.getAttribute('href'),location.href);return /^https?:$/.test(u.protocol) && !u.username && !u.password && !/(^|\.)blogger\.com$/i.test(u.hostname) && /\.html$/.test(u.pathname) ? u.href : '';}catch{return '';}}).filter(Boolean))];
+    return {excerpt,articleVerified:!!excerpt,articleUrl:commentOnly && links.length===1 ? links[0] : ''};
+  }
+
   async function detect(cfg) {
     const selectors = (cfg && cfg.selectors) || {};
     pageSelectors = selectors;
     try {
       const title = (document.querySelector('title')?.textContent || document.title || '').trim();
-      const article = q('article') || q('main') || q('.entry-content') || q('.post-content');
-      let excerpt = article ? article.innerText || '' : document.body?.innerText || '';
-      excerpt = excerpt.replace(/\s+/g, ' ').slice(0, 5000);
+      const article = articleContext(selectors,cfg?.limits || {});
 
       const captchaSel = selectors.captcha || [];
       const hasCaptcha = captchaSel.some((s) => q(s));
@@ -219,7 +237,7 @@
       }
       forms.sort((a, b) => (b.visible ? 1 : 0) - (a.visible ? 1 : 0));
 
-      return { ok: true, url: location.href, title, excerpt, forms: forms.slice(0, 3), hasCaptcha, loginRequired, commentLinks: commentLinkEvidence(selectors, cfg?.pageUrl, cfg?.limits || {}), commentExamples: commentExamples(selectors,cfg?.pageUrl,cfg?.limits || {}) };
+      return { ok: true, url: location.href, title, ...article, forms: forms.slice(0, 3), hasCaptcha, loginRequired, commentLinks: commentLinkEvidence(selectors, cfg?.pageUrl, cfg?.limits || {}), commentExamples: commentExamples(selectors,cfg?.pageUrl,cfg?.limits || {}) };
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
     }

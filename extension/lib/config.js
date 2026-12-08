@@ -75,6 +75,9 @@ export const LIMITS = {
   commentReviewAgeDays: 7,
   formHtmlChunk: 15000,  // 送 AI 识别的表单 HTML 截断长度
   articleTextChunk: 3000,// 送 AI 的正文截断长度
+  articleExcerptLimit: 5000,
+  articleMinTextLength: 80,
+  dailyPlanAutosaveMs: 500,
   discoverHtmlChunk: 20000,
   pageSettleMs: 1200,    // 注入前等待页面渲染时间
   submitProbeDelayMs: 3000, // Submit 后的结果探测等待（评论区异步上屏 / 提示文案渲染）
@@ -136,6 +139,13 @@ export const ANALYZE_SELECTORS = {
  * 实际发布时优先使用 AI 表单识别的结果，这里只做兜底。
  */
 export const PUBLISH_SELECTORS = {
+  articleBody: ['[itemprop="articleBody"]', '.entry-content', '.post-content', '.post-body', 'article'],
+  articleExclude: ['script', 'style', 'noscript', 'nav', 'header', 'footer', 'form', '[contenteditable]', '#comments', '.comments', '.comment', '.comment-thread', '[itemprop="comment"]', '#comment-holder', '.comment-list', '.comment-content', '.comment-text', '.comment-body', '[id^="comment-"]', '#disqus_thread', '#idc-container', '.sidebar', '.post-footer'],
+  originalArticleLink: ['.post-title a[href]', 'h3 a[href]', 'a[rel="bookmark"]'],
+  commentItem: ANALYZE_SELECTORS.commentItem,
+  commentName: ANALYZE_SELECTORS.commentName,
+  commentDate: ANALYZE_SELECTORS.commentDate,
+  commentReviewExclude: ANALYZE_SELECTORS.commentReviewExclude,
   comment: ['#comment', 'textarea[name="comment"]', 'textarea', '[contenteditable="true"]', '[contenteditable=""]', '[contenteditable="plaintext-only"]'],
   author: ['#author', 'input[name="author"]'],
   email: ['#email', 'input[name="email"]'],

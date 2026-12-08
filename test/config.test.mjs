@@ -5,6 +5,14 @@ import {
   ANALYZE_SELECTORS, PUBLISH_SELECTORS, LOGIN_HINTS, SUBMIT_HINTS,
 } from '../extension/lib/config.js';
 
+test('发布检测包含文章正文清理与评论样例选择器，不能退回整页正文',()=>{
+  for(const key of ['articleBody','articleExclude','originalArticleLink','commentItem','commentName','commentDate','commentReviewExclude'])
+    assert.ok(PUBLISH_SELECTORS[key]?.length,key);
+  assert.equal(PUBLISH_SELECTORS.articleBody.includes('body'),false);
+  assert.ok(PUBLISH_SELECTORS.articleBody.includes('.post-body'));
+  assert.ok(PUBLISH_SELECTORS.articleExclude.includes('#comments'));
+});
+
 test('默认四模型角色都指向 DEFAULT_MODEL', () => {
   const roles = ['discover', 'classify', 'formDetect', 'commentGen'];
   for (const role of roles) {
