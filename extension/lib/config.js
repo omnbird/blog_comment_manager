@@ -56,9 +56,11 @@ export const LIMITS = {
   backlinkLogWarning: 2000,
   backlinkRetentionMs: 90 * 24 * 60 * 60 * 1000,
   publishNavigationProbeMs: 350,
-  publishReadyTimeoutMs: 12000,
+  publishReadyTimeoutMs: 60000,
   publishReadyPollMs: 350,
   publishProbeTimeoutMs: 2000,
+  publishFormWaitMs: 60000,
+  publishFormPollMs: 1000,
   maxQueue: 5000,        // 收集队列上限
   maxSnowballDomains: 20, // 单轮自动滚雪球最多处理的域名数（含根域名）
   maxSeedScan: 200,      // 一次「从资源库提取种子」最多扫描的页面数
@@ -139,13 +141,16 @@ export const ANALYZE_SELECTORS = {
  * 实际发布时优先使用 AI 表单识别的结果，这里只做兜底。
  */
 export const PUBLISH_SELECTORS = {
-  articleBody: ['[itemprop="articleBody"]', '.entry-content', '.post-content', '.post-body', 'article'],
-  articleExclude: ['script', 'style', 'noscript', 'nav', 'header', 'footer', 'form', '[contenteditable]', '#comments', '.comments', '.comment', '.comment-thread', '[itemprop="comment"]', '#comment-holder', '.comment-list', '.comment-content', '.comment-text', '.comment-body', '[id^="comment-"]', '#disqus_thread', '#idc-container', '.sidebar', '.post-footer'],
+  articleBody: ['[itemprop="articleBody"]', '#diary .diary .text', '.diary .text', '.entry-content', '.post-content', '.post-body', 'article'],
+  articleFallback: ['main', '#main', '#content', '#contents', '[role="main"]', 'body'],
+  articleExclude: ['script', 'style', 'noscript', 'nav', 'header', 'footer', 'aside', '[role="navigation"]', 'form', '[contenteditable]', '#menu', '#nav', '#navigation', '#information', '#header', '#footer', '#utility', '#utilities', '#sidebar', '.menu', '.navigation', '.widget', '#trackback', '.trackback', '#comment', '#comments', '.comments', '.comment', '.comment-thread', '[itemprop="comment"]', '#comment-holder', '.comment-list', '.comment-content', '.comment-text', '.comment-body', '[id^="comment-"]', '#disqus_thread', '#idc-container', '.sidebar', '.post-footer', '[hidden]', '[aria-hidden="true"]'],
   originalArticleLink: ['.post-title a[href]', 'h3 a[href]', 'a[rel="bookmark"]'],
-  commentItem: ANALYZE_SELECTORS.commentItem,
+  commentItem: ['#comment > .comment', ...ANALYZE_SELECTORS.commentItem],
   commentName: ANALYZE_SELECTORS.commentName,
-  commentDate: ANALYZE_SELECTORS.commentDate,
+  commentDate: [...ANALYZE_SELECTORS.commentDate, '#comment > .comment > .textright', '#comment > .comment > h3'],
   commentReviewExclude: ANALYZE_SELECTORS.commentReviewExclude,
+  commentNameTextOnly: ['#comment > .comment > h3'],
+  commentAuthorWebsite: ['h3 a.top[href]', '.comment-author a[href]', '.fn a[href]'],
   comment: ['#comment', 'textarea[name="comment"]', 'textarea', '[contenteditable="true"]', '[contenteditable=""]', '[contenteditable="plaintext-only"]'],
   author: ['#author', 'input[name="author"]'],
   email: ['#email', 'input[name="email"]'],
@@ -154,10 +159,11 @@ export const PUBLISH_SELECTORS = {
   commentExpandOnFocus: ['textarea[aria-label="Enter Comment"]'],
   submitAction: ['a[onclick]', 'a[href^="javascript:"]', '[role="button"]'],
   commentScope: ['#IDCommentsNewThread', '#IDCommentReplyDiv'],
-  commentBody: ['.comment-content', '.comment-text', '.comment-body', '#idc-container .idc-c-t', '#disqus_thread .post-message', '.comments .comment-block .comment-content'],
+  commentBody: ['#comment > .comment > .text', '.comment-content', '.comment-text', '.comment-body', '#idc-container .idc-c-t', '#disqus_thread .post-message', '.comments .comment-block .comment-content'],
   commentLinkExclude: ['.comment-author', '[rel~="author"]', '.fn', '[role="button"]', '.comment-meta', '.comment-metadata', '.reply', '.comment-reply-link', '.comment-edit-link', '.avatar', '.comment-footer', '.comment-actions', '.idc-c-h', '.idc-c-f', '.idc-c-b', '.idc-postnav', 'form', '[contenteditable]'],
   saveInfo: ['#wp-comment-cookies-consent', 'input[name="wp-comment-cookies-consent"]'],
   captcha: ['.g-recaptcha', 'iframe[src*="recaptcha"]', '#captcha', '.h-captcha'],
+  captchaResponse: ['textarea[name="g-recaptcha-response"]', 'textarea[name="h-captcha-response"]', 'input[name="cf-turnstile-response"]'],
 };
 
 // 「需要登录才能评论」的提示文案关键词（小写匹配）

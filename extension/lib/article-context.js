@@ -1,4 +1,8 @@
 /** 文章输入的来源标记和缓存失效；评论页文字不能作为文章兜底。 */
+export function commentPromotionContext(cfg) {
+  return JSON.stringify([2,cfg.targetUrl || '',cfg.siteIntro || '',cfg.mainKeyword || '']);
+}
+
 export function articleFields(previous, data) {
   const articleVerified = data.articleVerified === true && !!data.excerpt?.trim();
   const changed = previous.articleVerified !== true || previous.excerpt !== data.excerpt || (previous.articleUrl || '') !== (data.articleUrl || '');

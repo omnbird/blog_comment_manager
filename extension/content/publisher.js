@@ -135,10 +135,16 @@
       const item = body.closest(itemSelector);
       if (!item || seen.has(item)) continue;
       seen.add(item);
-      const localField = (list) => qa((list || []).join(','),item).find((el) => el.closest(itemSelector) === item);
-      const name = localField(selectors.commentName);
+      const localField = (list) => {
+        for(const selector of list || []) {
+          const field=qa(selector,item).find((el)=>el.closest(itemSelector)===item);
+          if(field)return field;
+        }
+        return null;
+      };
+      const name = localField([...(selectors.commentName || []),...(selectors.commentNameTextOnly || [])]);
       const date = localField(selectors.commentDate);
-      const authorLink = name && (name.matches('a[href]') ? name : q('a[href]', name));
+      const authorLink = firstOf(selectors.commentAuthorWebsite,item) || (name && (name.matches('a[href]') ? name : q('a[href]', name)));
       const safeUrl = (value) => {
         try { const u = new URL(value, location.href); return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href : ''; } catch { return ''; }
       };
@@ -156,7 +162,11 @@
       const dateRaw = date?.getAttribute('datetime') || date?.getAttribute('content') || '';
       // 仅解析明确的 ISO 日期，页面“7 days ago”等文字只展示，不推算日期。
       const parsed = /^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(dateRaw) ? Date.parse(dateRaw) : NaN;
-      samples.push({name:(name?.textContent || '').trim().slice(0,limits.commentExampleTextLimit), authorUrl:authorLink ? safeUrl(authorLink.getAttribute('href') || '') : '',
+      let nameText=name?.textContent || '';
+      if(name && selectors.commentNameTextOnly?.some((selector)=>name.matches(selector))) {
+        const copy=name.cloneNode(true);qa('a',copy).forEach((node)=>node.remove());nameText=copy.textContent || '';
+      }
+      samples.push({name:nameText.trim().slice(0,limits.commentExampleTextLimit), authorUrl:authorLink ? safeUrl(authorLink.getAttribute('href') || '') : '',
         dateText:(date?.textContent || dateRaw).trim().slice(0,limits.commentExampleTextLimit), publishedAt:Number.isFinite(parsed) ? parsed : null,
         text:(body.textContent || '').trim().slice(0,limits.commentExampleTextLimit), links});
     }
@@ -167,18 +177,21 @@
 
   // ---------- detect：采集表单候选与页面信息 ----------
 
-  /** 文章只从明确正文容器读取，绝不把整页评论当原文。 */
+  /** 先定位正文，找不到再清理整页；所有来源均先剔除评论和控件。 */
   function articleContext(selectors, limits) {
     const commentOnly = /(^|\.)blogger\.com$/i.test(location.hostname) && /^\/comment\//.test(location.pathname);
     let excerpt = '';
     if (!commentOnly) {
-      for (const selector of selectors.articleBody || []) {
-        const candidate = q(selector);
-        if (!candidate || candidate.closest((selectors.articleExclude || []).join(','))) continue;
-        const copy = candidate.cloneNode(true);
-        qa((selectors.articleExclude || []).join(','),copy).forEach((node)=>node.remove());
-        const text = (copy.textContent || '').replace(/\s+/g,' ').trim();
-        if (text.length >= limits.articleMinTextLength) { excerpt=text.slice(0,limits.articleExcerptLimit);break; }
+      const excluded=(selectors.articleExclude || []).join(',');
+      for (const selector of [...(selectors.articleBody || []),...(selectors.articleFallback || [])]) {
+        for (const candidate of qa(selector)) {
+          if (!visible(candidate) || (excluded && candidate.closest(excluded))) continue;
+          const copy = candidate.cloneNode(true);
+          qa(excluded, copy).forEach((node) => node.remove());
+          const text = (copy.textContent || '').replace(/\s+/g, ' ').trim();
+          if (text.length >= limits.articleMinTextLength) { excerpt = text.slice(0, limits.articleExcerptLimit); break; }
+        }
+        if (excerpt) break;
       }
     }
     const links = [...new Set((selectors.originalArticleLink || []).flatMap((selector)=>qa(selector))
@@ -200,7 +213,8 @@
       const article = optional('article',()=>articleContext(selectors,cfg?.limits || {}),{excerpt:'',articleVerified:false,articleUrl:''});
 
       const captchaSel = selectors.captcha || [];
-      const hasCaptcha = captchaSel.some((s) => q(s));
+      const captchaSolved=(selectors.captchaResponse || []).some((selector)=>qa(selector).some((el)=>!!el.value?.trim()));
+      const hasCaptcha = captchaSel.some((s) => q(s)) && !captchaSolved;
 
       // 需要「登录才能评论」的判断
       let loginRequired = !!firstOf(['p.must-log-in', '.must-log-in', '.login-required']);
@@ -208,6 +222,8 @@
         const hay = (document.body?.innerText || '').toLowerCase().slice(0, 20000);
         loginRequired = ['log in to leave a comment', 'must be logged in', '请登录后发表评论'].some((h) => hay.includes(h));
       }
+      // 验证与登录页只读返回，不聚焦、展开或标记表单。
+      if(hasCaptcha || loginRequired)return {ok:true,url:location.href,title,...article,forms:[],hasCaptcha,loginRequired,commentLinks:{found:false},commentExamples:[]};
 
       // 富文本编辑器会隐藏原 textarea，只保留 contenteditable 编辑区。
       const forms = [];

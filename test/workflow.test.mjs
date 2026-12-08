@@ -50,3 +50,10 @@ test('正文链接默认关闭，需证据及手动开启，不相关主题禁�
   assert.equal(bodyLinkEnabled({formKind:'profile',commentLinks:{found:true}}),false);
   assert.equal(bodyLinkEnabled(),false);
 });
+
+test('品牌选择后从身份继续，不重新扫描证据，缺原文时直接填身份',async()=>{
+  const {resumePublishSteps}=await import('../extension/lib/workflow.js');
+  assert.deepEqual(resumePublishSteps({}),['prepareIdentity','summarize','genComment','fill']);
+  assert.deepEqual(resumePublishSteps({summary:'摘要',sumTitle:'标题'}),['prepareIdentity','genComment','fill']);
+  assert.deepEqual(resumePublishSteps({manualCommentOnly:true}),['prepareIdentity','fill']);
+});

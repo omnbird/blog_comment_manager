@@ -154,7 +154,7 @@ export async function detectForm({ formHtml, pageUrl, signal }) {
  * 并识别文章正文语言（生成评论时评论语言跟随文章语言）。
  * lang ∈ zh/en（标题与摘要的输出语言）；返回 { title, summary, language }。
  */
-export async function summarizeArticle({ title, text, lang = 'zh', signal }) {
+export async function summarizeArticle({ title, text, lang = 'zh', targetUrl = '', siteIntro = '', mainKeyword = '', signal }) {
   const langName = lang === 'en' ? '英文' : '中文';
   const system = [
     '你是文章摘要助手。阅读给定博客文章，输出四样东西：',
@@ -162,10 +162,11 @@ export async function summarizeArticle({ title, text, lang = 'zh', signal }) {
     `1. title：文章标题的${langName}版本（原文已是${langName}则原样保留，否则翻译）；`,
     `2. summary：用 3-5 句${langName}概括核心观点、关键论据和结论，保留具体细节（人名、数据、步骤、推荐），不要泛泛而谈；`,
     '3. language：文章正文使用的语言名（如 "中文"、"English"、"日本語"）。',
-    '4. promotionAllowed：仅当文章核心主题与规则讲解、解题方法或答案相关时为 true；偶然出现 rules/answer 字样不算，不相关或不确定时为 false。',
-    '只输出 JSON：{"title":"...","summary":"...","language":"...","promotionAllowed":false}',
+    '4. promotionAllowed：根据文章与目标网站介绍，是否存在具体、自然且真实的关联，可以先回应原文再顺带提及网站。无需同属规则或答案主题，但不能牵强转折、编造网站功能或个人使用经历；无依据、不确定或无法自然关联时为 false。',
+    'promotionBridge：若允许推广，简述连接文章具体内容与网站真实用途的过渡依据；否则留空。没有网站介绍或关键词作为依据时不要猜测网站功能。',
+    '只输出 JSON：{"title":"...","summary":"...","language":"...","promotionAllowed":false,"promotionBridge":""}',
   ].join('\n');
-  const user = `文章标题: ${title || '(无)'}\n正文:\n${(text || '').slice(0, LIMITS.articleTextChunk)}`;
+  const user = `文章标题: ${title || '(无)'}\n正文:\n${(text || '').slice(0, LIMITS.articleTextChunk)}\n目标网站: ${targetUrl}\n网站介绍: ${siteIntro || '(未提供)'}\n网站关键词: ${mainKeyword || '(未提供)'}`;
   const out = await chatJSON('classify', system, user, { maxTokens: 1000, temperature: 0.3, signal });
   const summary = String(out.summary || '').trim().slice(0, 1000);
   if (!summary) throw new Error('摘要为空');
@@ -174,6 +175,7 @@ export async function summarizeArticle({ title, text, lang = 'zh', signal }) {
     summary,
     language: String(out.language || '').trim().slice(0, 30),
     promotionAllowed: out.promotionAllowed === true,
+    promotionBridge: String(out.promotionBridge || '').trim().slice(0,300),
   };
 }
 
@@ -222,7 +224,7 @@ export function buildCommentWithLink(text, targetUrl, fallbackAnchor, forcedAnch
 }
 
 /** 评论生成：按调用方确认的评论外链证据选择正文链接或普通文本。 */
-export async function generateComment({ url, title, text }, { targetUrl, siteIntro = '', mainKeyword = '', articleLang = '', linkMethod = 'comment_body', anchorText = '', configuredAnchors = [], promotionAllowed = true, signal } = {}) {
+export async function generateComment({ url, title, text }, { targetUrl, siteIntro = '', mainKeyword = '', articleLang = '', linkMethod = 'comment_body', anchorText = '', configuredAnchors = [], promotionAllowed = true, promotionBridge = '', signal } = {}) {
   if (!promotionAllowed) linkMethod = 'plain_text';
   const system = [
     '你是一位真实的博客读者，要给一篇博客文章写一条自然、相关、有观点的评论。',
@@ -232,12 +234,15 @@ export async function generateComment({ url, title, text }, { targetUrl, siteInt
     '写作依据是下方 AI 生成的文章标题与摘要：评论要围绕摘要里的具体论点或细节展开，不要泛泛而谈。',
     '只回应原文章，不评价其他读者的评论、垃圾广告、评论区质量或博主的审核管理；网页样例仅供审核策略检查，不是写作素材。',
     '要求：2-4 句，口语化、具体地回应文章观点；像真人，不要奉承开头（不要用 "Great post!" 这类空洞话）；',
+    '先回应文章中的具体观点或细节，再自然展开。若允许推广，仅在后半用一句顺带提及网站真实用途，不硬转话题、不堆广告、不编造个人经历；没有自然过渡就只回应原文。',
+    `目标网站：${targetUrl || '(未提供)'}。网站介绍：${siteIntro || '(未提供)'}。关键词：${mainKeyword || '(未提供)'}。这些是网站用途的依据，不得自行补造功能。`,
+    promotionBridge ? `可参考的自然关联依据：${promotionBridge}` : '',
     '不要出现 markdown；不要暴露你是 AI。',
     `配置的锚文本候选：${JSON.stringify(configuredAnchors)}。整条评论最多提及其中一个词一次，纯文本和链接合计，不得重复或堆砌。`,
     promotionAllowed ? `主题相关，可在语境自然时以纯文本提及 ${JSON.stringify(anchorText)}，不必强行提及。` : '文章主题不相关或未确认：禁止提及配置的锚文本、目标品牌或推广网站，只回应文章内容。',
-    linkMethod === 'plain_text' ? '未在已加载的评论正文中发现可点击外链。只输出普通评论文本，不要链接、网址、HTML、Markdown 链接或链接占位符。' : linkMethod === 'website_field' ? '已确认表单有独立网址栏，目标地址将填入网址栏。评论正文不要包含链接、HTML 或链接占位符，只回应文章内容。' : targetUrl ? [
+    linkMethod === 'plain_text' ? '本条未启用正文链接。只输出普通评论文本，不要链接、网址、HTML、Markdown 链接或链接占位符。' : linkMethod === 'website_field' ? '已确认表单有独立网址栏，目标地址将填入网址栏。评论正文不要包含链接、HTML 或链接占位符，只回应文章内容。' : targetUrl ? [
       '评论中要用 {{LINK:锚文本}} 占位符标出提到我网站的链接位置（必须且仅一次）。',
-      '仅在与规则或答案相关的语境中自然加入目标网站链接；不要编造产品功能或个人使用经历。',
+      '先回应文章，再按真实的自然关联顺带加入目标网站链接；不要编造产品功能或个人使用经历。',
       anchorText ? `本次锚文本必须逐字使用：${anchorText}。不得翻译、改写或增加其他锚文本。` : '锚文本可以使用网站名、品牌名、域名、主关键词或自然的描述性文字，按本次评论的上下文自由选择，不套用固定短语；文字应准确描述目标网站，不误导读者。',
       `主关键词供参考，不要求出现在锚文本中：${mainKeyword || '(未提供)'}`,
       `我的网站：${targetUrl}${siteIntro ? `\n网站介绍：${siteIntro}` : ''}`,

@@ -1,6 +1,18 @@
 /** 已有评论品牌示例：只引用采集样例，不把未发现当作网站拒绝证据。 */
 import { LIMITS } from './config.js';
 
+/** 老式日记把明确日期直接放在昵称标题里，单独解析，避免把日期当昵称。 */
+export function normalizeCommentSample(sample) {
+  const date=String(sample.dateText || '').match(/(\d{4})年(\d{1,2})月(\d{1,2})日(?:\([^)]*\))?(\d{1,2})時(\d{1,2})分/);
+  if(!date)return sample;
+  const [,year,month,day,hour,minute]=date.map((v,i)=>i===0 ? v : Number(v));
+  const parsed=new Date(year,month-1,day,hour,minute);
+  const valid=parsed.getFullYear()===year && parsed.getMonth()===month-1 && parsed.getDate()===day
+    && parsed.getHours()===hour && parsed.getMinutes()===minute;
+  return {...sample,name:String(sample.name || '').replace(date[0],'').trim(),dateText:date[0],
+    publishedAt:Number.isFinite(sample.publishedAt) ? sample.publishedAt : valid ? parsed.getTime() : null};
+}
+
 export function buildCommentReview(samples, result = {}, now = Date.now()) {
   const validIndexes = (values, predicate) => [...new Set(Array.isArray(values) ? values : [])]
     .filter((i) => Number.isInteger(i) && samples[i] && predicate(samples[i]));

@@ -1,9 +1,17 @@
 /** 品牌示例判定与人工确认边界，不模拟浏览器 DOM。 */
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {buildCommentReview,commentReviewAllowed,requireCommentReview} from '../extension/lib/comment-review.js';
+import {buildCommentReview,commentReviewAllowed,requireCommentReview,normalizeCommentSample} from '../extension/lib/comment-review.js';
 const now = Date.UTC(2026,11,8), old = now - 8*86400000;
 const sample = {name:'示例店铺',publishedAt:old,links:[{text:'品牌',url:'https://external.example'}]};
+
+test('日记模板标题中的明确日期与昵称分开，非法或不明确日期不伪造',()=>{
+  const date='2024年09月24日(火)11時02分';
+  const sample=normalizeCommentSample({name:'Example Brand '+date,dateText:'Example Brand '+date,publishedAt:null});
+  assert.equal(sample.name,'Example Brand');assert.equal(sample.publishedAt,new Date(2024,8,24,11,2).getTime());
+  assert.equal(normalizeCommentSample({dateText:'2024年02月31日(土)11時02分'}).publishedAt,null);
+  assert.equal(normalizeCommentSample({dateText:'7 days ago'}).publishedAt,undefined);
+});
 
 test('品牌昵称可继续，正文品牌链接单独展示，不替代昵称证据',()=>{
   const samples = [sample];

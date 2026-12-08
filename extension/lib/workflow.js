@@ -23,6 +23,16 @@ export function missingPublishSteps(manual = {}, onlyStep = null) {
   return steps;
 }
 
+/** 人工确认品牌策略后从身份准备继续，不重跑会再次改变证据的前置扫描。 */
+export function resumePublishSteps(manual = {}) {
+  const steps=['prepareIdentity'];
+  if(manual.formKind !== 'profile' && !manual.manualCommentOnly) {
+    if(!manual.summary || !manual.sumTitle)steps.push('summarize');
+    if(!manual.comment)steps.push('genComment');
+  }
+  steps.push('fill');return steps;
+}
+
 export function homeNextAction(snapshot) {
   const count = snapshot?.resources?.length || 0;
   if (!count) return 'import';

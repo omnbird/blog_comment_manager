@@ -4,7 +4,7 @@
  */
 import { setLanguage, t, applyI18n } from '../lib/i18n.js';
 import { parseDelimited, mapResourceRows, mapResourceJson, toCSV, fmtTime, abortable } from '../lib/util.js';
-import { missingPublishSteps } from '../lib/workflow.js';
+import { missingPublishSteps, resumePublishSteps } from '../lib/workflow.js';
 import { LIMITS } from '../lib/config.js';
 import { projectId } from '../lib/projects.js';
 import { pageUrl, siteQuery } from '../lib/backlink-log.js';
@@ -112,6 +112,7 @@ function acceptSnapshot(next) {
   if (session && pub?.tabId === session.tabId && (pub.sourceUrl || pub.resourceUrl) === session.item.url
     && (!session.documentId || pub.pageDocumentId === session.documentId)) {
     session.manual = pub.manual || {};
+    if(session.busy && pub.uiStatus?.key==='waitingForCommentForm')session.status=t(pub.uiStatus.key,pub.uiStatus.params);
     session.pageUrl = pub.resourceUrl;
     if (!session.dirty && session.lastComment !== session.manual.comment) {
       session.lastComment = session.manual.comment;
@@ -146,7 +147,8 @@ function renderCommentReview(s, locked) {
   if (!review) return;
   const ready = review.status === 'brand_found' || review.accepted;
   const status = review.accepted ? 'commentReviewAccepted' : ({brand_found:'commentReviewFound',not_found:'commentReviewMissing'})[review.status] || 'commentReviewInsufficient';
-  $('#comment-review-status').textContent = t(status,{n:review.samples.length,old:review.oldCount,days:LIMITS.commentReviewAgeDays});
+  $('#comment-review-status').textContent = t(status,{n:review.samples.length,old:review.oldCount,days:LIMITS.commentReviewAgeDays})
+    + (review.accepted && s.status ? ` ${s.status}` : '');
   const safeLink = (url,label) => {
     try { const u = new URL(url); if (/^https?:$/.test(u.protocol) && !u.username && !u.password) return `<a href="${esc(u.href)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`; } catch {}
     return esc(label);
@@ -157,7 +159,7 @@ function renderCommentReview(s, locked) {
     const date = Number.isFinite(row.publishedAt) ? new Date(row.publishedAt).toLocaleDateString() : [t('commentReviewUnknownDate'),row.dateText].filter(Boolean).join(' · ');
     const name = row.name || t('commentReviewUnknownName');
     return `<article><strong>${row.authorUrl ? safeLink(row.authorUrl,name) : esc(name)}</strong><p>${esc(date)}${old ? ` · ${esc(t('commentReviewOld',{days:LIMITS.commentReviewAgeDays}))}` : ''}</p>${review.authorBrands.includes(i) ? `<p>${t('commentReviewAuthorBrand')}</p>` : ''}${review.bodyBrands.includes(i) ? `<p>${t('commentReviewBodyBrand')}</p>` : ''}<p>${esc(row.text)}</p><p>${row.links.length ? t('commentReviewBodyLinks')+row.links.map((a)=>safeLink(a.url,a.text)).join(' · ') : t('commentReviewNoBodyLinks')}</p></article>`;
-  }).join('') || `<p class="scope-hint">${t('commentReviewNoSamples')}</p>`;
+  }).join('') || `<p class="scope-hint">${t(review.accepted ? 'commentReviewNoSamplesAccepted' : 'commentReviewNoSamples')}</p>`;
   $('#comment-review-actions').hidden = ready;
   $('#comment-review-continue').disabled = !!s.busy || transitionBusy || locked;
   $('#comment-review-skip').disabled = !!s.busy || transitionBusy || locked;
@@ -397,19 +399,21 @@ async function openItem(item,reuseTabId=null) {
     else { s.status = t('keyBeforePrepare'); renderWorkspace(); }
   } catch(e) { if (live(s)) { s.status=e.message;s.error=true;renderWorkspace(); } }
 }
-async function waitPageUsable(s) {
+async function waitPageUsable(s, preserveDocument = false) {
   const started = Date.now();
   while (live(s) && Date.now() - started < LIMITS.publishReadyTimeoutMs) {
     try {
       const response = await rpc({type:'pub:ready',expectedTabId:s.tabId,previousUrl:s.previousUrl,previousDocumentId:s.previousDocumentId},{signal:s.controller.signal,timeout:LIMITS.publishProbeTimeoutMs});
       if (!live(s)) return false;
       if (response.ready && response.url) {
+        if(preserveDocument && (response.documentId!==s.documentId || response.url.split('#')[0]!==s.pageUrl.split('#')[0]))
+          throw Object.assign(new Error(t('reviewPageChanged')),{code:'page_changed'});
         if (s.documentId && s.documentId !== response.documentId) {
           s.manual = {}; s.dirty = false; s.lastComment = ''; setCommentEditor('');
         }
         s.documentId = response.documentId || ''; s.pageUrl = response.url; return true;
       }
-    } catch(e) { if (e.name==='AbortError') throw e; }
+    } catch(e) { if (e.name==='AbortError' || e.code==='page_changed') throw e; }
     if (!live(s)) return false;
     s.status=t('loadingSkippable',{seconds:Math.floor((Date.now()-started)/1000)});renderWorkspace();
     await abortable(new Promise((resolve)=>setTimeout(resolve,LIMITS.publishReadyPollMs)),s.controller.signal);
@@ -417,24 +421,24 @@ async function waitPageUsable(s) {
   if (live(s)) throw new Error(t('pageNotReady'));
   return false;
 }
-async function prepareResource(s,onlyStep=null) {
+async function prepareResource(s,onlyStep=null,resumeAfterReview=false) {
   if (!s || s.busy || transitionBusy || submitting()) return;
   if (onlyStep !== 'checkForm' && !snapshot.settings.hasKey) return chrome.runtime.openOptionsPage();
   if (s.controller.signal.aborted) { s.controller=new AbortController();s.operationId=crypto.randomUUID(); }
   s.busy=true;s.error=false;s.dirty=false;renderWorkspace();
   try {
-    if (!await waitPageUsable(s) || !live(s)) return;
-    const steps = missingPublishSteps(s.manual, onlyStep);
+    if (!await waitPageUsable(s,resumeAfterReview) || !live(s)) return;
+    const steps = resumeAfterReview ? resumePublishSteps(s.manual) : missingPublishSteps(s.manual, onlyStep);
     for (let index = 0; index < steps.length; index++) {
       let step = steps[index];
       if (step === 'fill' && s.manual.formKind !== 'profile' && !s.manual.manualCommentOnly && !s.manual.comment) { steps.splice(index, 0, 'genComment'); step = 'genComment'; }
       if (!live(s)) return;
       if (s.manual.formKind === 'profile' && ['summarize', 'genComment'].includes(step)) continue;
       if (s.manual.manualCommentOnly && ['summarize','genComment'].includes(step) && !onlyStep) continue;
-      s.status=t(({checkForm:'asstCheckingForm',summarize:'asstSummarizing',genComment:'asstGenerating',detectForm:'asstDetecting',fill:'asstFilling'})[step]);
+      s.status=t(({checkForm:'asstCheckingForm',summarize:'asstSummarizing',genComment:'asstGenerating',detectForm:'asstDetecting',prepareIdentity:'preparingPublishIdentity',fill:'asstFilling'})[step]);
       renderWorkspace();
       const response=await rpc({type:'pub:step',step,expectedTabId:s.tabId,expectedUrl:s.pageUrl,
-        operationId:s.operationId,sourceUrl:s.item.url,expectedProjectId:s.projectId,expectedTargetUrl:s.targetUrl,expectedDocumentId:s.documentId},{signal:s.controller.signal,timeout:(snapshot.settings.aiTimeoutMs || 20000)*4+30000});
+        operationId:s.operationId,sourceUrl:s.item.url,expectedProjectId:s.projectId,expectedTargetUrl:s.targetUrl,expectedDocumentId:s.documentId},{signal:s.controller.signal,timeout:LIMITS.publishFormWaitMs+(snapshot.settings.aiTimeoutMs || 20000)*4+30000});
       if (!live(s)) return;
       await rpc({type:'getSnapshot'},{signal:s.controller.signal});
       if (!live(s)) return;
@@ -798,8 +802,9 @@ function bind() {
     try {
       await rpc({type:'pub:acceptCommentReview',expectedTabId:s.tabId,resourceUrl:s.pageUrl,targetUrl:s.targetUrl,expectedDocumentId:s.documentId,fingerprint:s.manual.commentReview?.fingerprint});
       if(session!==s)return;
-      localBatchId='';s.error=false;s.lastComment='';setCommentEditor('');
-      transitionBusy=false;await prepareResource(s);
+      localBatchId='';s.error=false;s.lastComment='';s.status=t('commentReviewResuming');setCommentEditor('');
+      s.controller=new AbortController();s.operationId=crypto.randomUUID();
+      transitionBusy=false;await prepareResource(s,null,true);
     }catch(e){toast(e.message,true);}finally{transitionBusy=false;renderWorkspace();}
   };
   $('#comment-review-skip').onclick=()=>skipOrInvalidate();

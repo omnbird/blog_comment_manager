@@ -166,6 +166,26 @@ test('正文主题限制禁止不相关提及，相关主题最多一次，包�
   await assert.rejects(generateComment(article,{...options,linkMethod:'comment_body'}),/评论未带链接/);
 });
 
+test('自然关联判断使用网站真实介绍，普通文本评论也能获得网站用途依据',async()=>{
+  const {summarizeArticle,generateComment}=await import('../extension/lib/openrouter.js');
+  const requests=[];
+  globalThis.fetch=async(_url,init)=>{
+    const body=JSON.parse(init.body);requests.push(body);
+    const content=body.messages[0].content.includes('文章摘要助手')
+      ? JSON.stringify({summary:'文章讲商务着装',language:'中文',promotionAllowed:true,promotionBridge:'忙碌工作后的放松休息'})
+      : '文章的着装建议很实用。工作间隙也可用 Quiet Space 的静态影像放松一下。';
+    return {ok:true,json:async()=>({choices:[{message:{content}}]})};
+  };
+  const cfg={targetUrl:'https://quiet.example',siteIntro:'以静态影像帮助放松',mainKeyword:'放松'};
+  const article=await summarizeArticle({title:'商务着装',text:'文章正文',...cfg});
+  assert.equal(article.promotionAllowed,true);assert.equal(article.promotionBridge,'忙碌工作后的放松休息');
+  const comment=await generateComment({title:'商务着装',text:article.summary},{...cfg,linkMethod:'plain_text',anchorText:'Quiet Space',configuredAnchors:['Quiet Space'],promotionBridge:article.promotionBridge});
+  assert.equal(comment.includes('<a'),false);assert.equal(comment.includes('Quiet Space'),true);
+  assert.ok(requests[0].messages[1].content.includes(cfg.siteIntro));
+  assert.ok(requests[1].messages[0].content.includes(cfg.siteIntro));
+  assert.ok(requests[1].messages[0].content.includes('先回应文章'));
+});
+
 test('generateComment 评论语言跟随文章语言', async () => {
   const { generateComment } = await import('../extension/lib/openrouter.js');
   let captured;

@@ -1,7 +1,14 @@
 /** 文章与评论输入隔离及旧摘要失效，不模拟 DOM。 */
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {articleFields,requireArticleContext} from '../extension/lib/article-context.js';
+import {articleFields,requireArticleContext,commentPromotionContext} from '../extension/lib/article-context.js';
+
+test('关联判断缓存绑定当前目标与网站介绍，修改用途后不能复用旧判断',()=>{
+  const cfg={targetUrl:'https://mine.example',siteIntro:'静态影像用于放松',mainKeyword:'放松'};
+  assert.equal(commentPromotionContext(cfg),commentPromotionContext({...cfg}));
+  assert.notEqual(commentPromotionContext(cfg),commentPromotionContext({...cfg,siteIntro:'拼字游戏提示'}));
+  assert.notEqual(commentPromotionContext(cfg),commentPromotionContext({...cfg,targetUrl:'https://mine.example/inner'}));
+});
 
 test('没有明确原文来源时拒绝摘要、正文准备，旧摘要及评论必须失效',()=>{
   const previous={summary:'评论区摘要',comment:'评价广告的旧评论',identity:{name:'保留昵称'}};

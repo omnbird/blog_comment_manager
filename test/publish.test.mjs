@@ -11,6 +11,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { installIdbStub } from './stubs.mjs';
+import {commentPromotionContext} from '../extension/lib/article-context.js';
 
 installIdbStub();
 
@@ -36,12 +37,13 @@ globalThis.chrome = {
 let PublishAssistant, selectPublishCandidates, idbGet, idbGetAll, idbPutAll, getState;
 
 before(async () => {
+  const {LIMITS}=await import('../extension/lib/config.js');LIMITS.publishFormWaitMs=0;
   ({ PublishAssistant, selectPublishCandidates } = await import('../extension/background/publish.js'));
   ({ idbGet, idbGetAll, idbPutAll } = await import('../extension/lib/idb.js'));
   ({ getState } = await import('../extension/lib/storage.js'));
 });
 
-const assistant = () => new PublishAssistant(async () => {});
+const assistant = () => { const a=new PublishAssistant(async()=>{});a.injectAll=async()=>{};return a; };
 
 test('选择资源：即使当前是插件页面也在新标签打开，不覆盖原标签', async () => {
   activeTabUrl = '';
@@ -660,7 +662,7 @@ test('评论生成只按正文外链证据决定带链接，有网址栏也不�
     for (const [found,includeBodyLink,promotionAllowed] of [[true,true,true],[false,true,true],[true,false,true],[true,true,false],[true,undefined,true]]) {
       const rt = { tabId: 1, resourceUrl: activeTabUrl, manual: {
         formValidated: true, articleVerified:true, excerpt:'Verified article content', commentReview: {status:'brand_found'}, formKind: 'blog_comment', form: { linkMethod: 'website_field' },
-        sumTitle: '缓存标题', summary: '缓存摘要', artLang: '中文', commentLinks: { found }, includeBodyLink, promotionAllowed,
+        sumTitle: '缓存标题', summary: '缓存摘要', artLang: '中文', promotionContext:commentPromotionContext({targetUrl:'https://target.example'}), commentLinks: { found }, includeBodyLink, promotionAllowed,
       } };
       st.publishRuntime = rt;
       const a = assistant();
@@ -686,6 +688,38 @@ test('评论生成只按正文外链证据决定带链接，有网址栏也不�
       assert.equal(identityCalls,1,'重写正文只复用身份，不重复请求邮箱或随机选名');
     }
   } finally { LIMITS.aiDelayMs = delay; globalThis.fetch = originalFetch; }
+});
+
+test('品牌人工确认后直接恢复身份、摘要、正文和填表，不重新扫描或再次暂停',async()=>{
+  const {resumePublishSteps}=await import('../extension/lib/workflow.js');
+  const {idbPut}=await import('../extension/lib/idb.js');
+  const {localDay}=await import('../extension/lib/daily-plan.js');
+  const {LIMITS}=await import('../extension/lib/config.js');
+  const st=getState(),a=assistant(),get=chrome.tabs.get,fetch=globalThis.fetch,delay=LIMITS.aiDelayMs;
+  activeTabUrl='https://resume-review.example/post';
+  const home='https://resume-brand.example';st.assistantTask={projectId:home,targetUrl:home};
+  st.settings.openrouterKey='test-key';st.settings.summaryLang='zh';LIMITS.aiDelayMs=0;
+  await idbPut('projects',{id:home,targetUrl:home});
+  await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[{targetUrl:home,count:10,anchors:['Brand']}]});
+  const rt={tabId:1,resourceUrl:activeTabUrl,manual:{formValidated:true,formKind:'blog_comment',articleVerified:true,
+    excerpt:'真实文章正文',title:'原文',form:{comment:'#comment'},candidateId:0,
+    commentReview:{status:'insufficient',accepted:true,fingerprint:'already-confirmed'}}};
+  st.publishRuntime=rt;a.bind=async()=>rt;
+  let scans=0,identities=0,filled=false;
+  a.detectAll=async()=>{scans++;throw new Error('不应重新扫描');};
+  a.summarize=async()=>({title:'原文',summary:'真实摘要',language:'中文',promotionAllowed:false});
+  a.frameCall=async(_tab,_frame,fn)=>{if(fn==='fill')filled=true;return {ok:true,filled:{comment:true,author:true,email:true,website:true}};};
+  chrome.tabs.get=async()=>({id:1,url:activeTabUrl});
+  globalThis.fetch=async(_url,init)=>{
+    const identity=JSON.parse(init.body).messages[0].content.includes('读者身份');if(identity)identities++;
+    return {ok:true,json:async()=>({choices:[{message:{content:identity ? '{"name":"Brand","email":"brand@example.com"}' : '文章的具体建议值得讨论。'}}]})};
+  };
+  try{
+    for(const step of resumePublishSteps(rt.manual))assert.equal((await a.onStep(step,1,'resume-confirmed',activeTabUrl)).ok,true,step);
+    assert.equal(scans,0);assert.equal(identities,1);assert.equal(filled,true);
+    assert.equal(rt.stage,'awaiting_review');assert.equal(rt.manual.commentReview.accepted,true);
+    assert.equal(rt.manual.comment,'文章的具体建议值得讨论。');
+  }finally{chrome.tabs.get=get;globalThis.fetch=fetch;LIMITS.aiDelayMs=delay;}
 });
 
 test('无品牌证据在身份准备前暂停，重复检测保留确认，文档变化重新确认', async () => {
