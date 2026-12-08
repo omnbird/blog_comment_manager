@@ -113,10 +113,13 @@ export class PublishAssistant {
     };
   }
 
-  /** 名字与当前目标页绑定，普通评论和资料页同样从该页词组取名。 */
+  /** 昵称优先使用当前页词组；计划中的内页未配词时继承项目首页词组。 */
   async identityName(cfg) {
-    const name = selectDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl);
-    if (!name) throw new Error('请先在每日发布设置中，为当前目标页添加锚文本，作为发布名字备选');
+    const progress = await loadDailyProgress(cfg.projectId);
+    const target = progress?.targets.find((row) => row.targetUrl === projectId(cfg.targetUrl));
+    const name = selectDailyAnchor(progress, cfg.targetUrl)
+      || (target && projectId(cfg.targetUrl) !== projectId(cfg.projectId) ? selectDailyAnchor(progress, cfg.projectId) : '');
+    if (!name) throw new Error('请先在每日发布设置中，为当前目标页或项目首页添加锚文本，作为发布名字备选');
     return name;
   }
 

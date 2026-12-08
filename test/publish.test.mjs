@@ -730,7 +730,7 @@ test('失败、跳过不自动验证；后续成功不清除资源已有审核�
 });
 
 
-test('发布名字按当前目标页独立选词；无配置时提示设置，不能回退到 AI 随机名字',async()=>{
+test('发布昵称优先当前页词组，空白内页继承首页；两处均无配置时提示设置',async()=>{
   const {idbPut}=await import('../extension/lib/idb.js');
   const {localDay}=await import('../extension/lib/daily-plan.js');
   const home='https://identity-brand.example',inner=home+'/solver';
@@ -739,5 +739,10 @@ test('发布名字按当前目标页独立选词；无配置时提示设置，�
   const a=assistant();
   assert.equal(await a.identityName({projectId:home,targetUrl:home}),'Home Brand');
   assert.equal(await a.identityName({projectId:home,targetUrl:inner}),'Solver Brand');
+  await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[{targetUrl:home,count:10,anchors:['Home Brand']},{targetUrl:inner,count:10,anchors:[]}]});
+  assert.equal(await a.identityName({projectId:home,targetUrl:inner}),'Home Brand');
   await assert.rejects(a.identityName({projectId:home,targetUrl:home+'/missing'}),/添加锚文本/);
+  await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[{targetUrl:home,count:10},{targetUrl:inner,count:10}]});
+  await assert.rejects(a.identityName({projectId:home,targetUrl:inner}),/添加锚文本/);
+  await assert.rejects(a.identityName({projectId:home,targetUrl:home}),/添加锚文本/);
 });
