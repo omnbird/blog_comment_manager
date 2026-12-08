@@ -1,10 +1,12 @@
+import { bodyLinkEnabled } from '../lib/workflow.js';
 /** 提交接续：显式批次授权、持久提交锁、跨导航只读探测。未知结果绝不重投。 */
 import { getState, save, addLog } from '../lib/storage.js';
 import { idbGet, idbGetAll, idbPut, idbUpdate } from '../lib/idb.js';
-import { pageUrl, canSubmit, countSubmission, newBacklinkCheck, nextBacklinkCheck, sameBacklinkPage } from '../lib/backlink-log.js';
+import { pageUrl, canSubmit, countSubmission, newBacklinkCheck } from '../lib/backlink-log.js';
 import { LIMITS, SUBMIT_HINTS } from '../lib/config.js';
 import { fmtDateTime, sleep } from '../lib/util.js';
-import { readFrames, mergeFrameCheck, checkerConfig } from './backlink-checks.js';
+import { readFrames, checkerConfig } from './backlink-checks.js';
+import { localDay, loadDailyProgress, validateDailyAnchor, commentAnchor } from '../lib/daily-plan.js';
 
 export function receiptResult(frames, attempt) {
   const messages = frames.flatMap((f) => f.result.messages.filter((s) => !(attempt.baselineMessages || []).includes(s)));
@@ -17,6 +19,14 @@ export function receiptResult(frames, attempt) {
   return null;
 }
 
+/** 自动模式需要本次回显或文档切换证据；单纯点击后的静默不能证明实际提交。 */
+export function hasSubmissionResponse({ frames, top }, attempt, receipt = receiptResult(frames, attempt)) {
+  if (receipt && ['ok', 'pending'].includes(receipt.status)) return true;
+  if (attempt.pageDocumentId && top.documentId && attempt.pageDocumentId !== top.documentId) return true;
+  const submittedFrame = frames.find((f) => f.frameId === attempt.frameId);
+  return !!(attempt.documentId && submittedFrame?.documentId && attempt.documentId !== submittedFrame.documentId);
+}
+
 export class Submissions {
   constructor(publish, checks, notify) { this.publish = publish; this.checks = checks; this.notify = notify; this.monitoring = new Set(); this.armBusy = false; this.pending = new Set(); this.disposed = false; }
   track(task) { this.pending.add(task); return task.finally(()=>this.pending.delete(task)); }
@@ -25,13 +35,17 @@ export class Submissions {
   finish(...args) { if(this.disposed)return Promise.resolve();return this.track(this.finishInner(...args)); }
   async start(mode, limit) {
     if (!['manual', 'auto'].includes(mode) || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('发布模式或本轮条数无效（1–100）');
-    const st = getState(), targetUrl = this.publish.taskConfig().targetUrl;
+    const st = getState(), cfg = this.publish.taskConfig(), targetUrl = cfg.targetUrl;
     if (!targetUrl) throw new Error('请先选择发布项目');
     if ((await idbGetAll('publishAttempts')).some((a) => a.state === 'submitting')) throw new Error('上一条仍在提交，请等待结果');
     await this.stop();
     if ((await idbGetAll('publishAttempts')).some((a) => a.state === 'submitting')) throw new Error('上一条已经点击提交，请先等待结果');
+    const daily = await loadDailyProgress(cfg.projectId || targetUrl);
+    if (daily && !daily.remaining) throw new Error('今日计划已完成，请先调整每日发布设置');
     st.settings.publishMode = mode; st.settings.publishLimit = limit;
-    st.publishBatch = { id: crypto.randomUUID(), targetUrl, mode, limit, completed: 0, counted: [], active: true, reason: '' };
+    st.publishBatch = { id: crypto.randomUUID(), targetUrl, mode, limit: daily ? Math.min(limit, daily.remaining) : limit,
+      ...(daily ? { projectId: daily.projectId, date: daily.date, targetUrls: daily.targets.map((r) => r.targetUrl) } : {}),
+      completed: 0, counted: [], active: true, reason: '' };
     await this.notify(['settings', 'publishBatch']);
     return { ok: true };
   }
@@ -50,10 +64,17 @@ export class Submissions {
     let attempt;
     try {
       const st = getState(), batch = st.publishBatch, rt = st.publishRuntime, cfg = this.publish.taskConfig();
-      if (!canSubmit(batch, cfg.targetUrl) || msg.batchId !== batch.id) throw new Error('本轮已停止或已达到发布上限');
+      if (!canSubmit(batch, cfg.targetUrl, cfg.projectId || cfg.targetUrl) || msg.batchId !== batch.id) throw new Error('本轮已停止或已达到发布上限');
+      if (batch.projectId) {
+        const daily = await loadDailyProgress(batch.projectId);
+        if (batch.date !== localDay() || !daily?.remaining || !daily.targets.some((r) => r.targetUrl === cfg.targetUrl && r.remaining > 0))
+          throw new Error('当天计划已完成或日期已改变，请重新开始');
+      }
       const tab = await this.publish.activeTab();
       if (!rt || !tab || tab.id !== msg.tabId || rt.tabId !== tab.id || rt.stage !== 'awaiting_review'
         || rt.operationId !== msg.operationId || !rt.manual?.formValidated || tab.url !== rt.resourceUrl) throw new Error('当前页面或表单未就绪，请重新准备');
+      if (rt.manual.formKind !== 'profile' && rt.manual.articleVerified === false)
+        throw new Error('本条需要自行填写评论，请在网页手动提交后确认，不启用自动提交或接续监听');
       const url = pageUrl(rt.sourceUrl || rt.resourceUrl), key = [url, cfg.targetUrl];
       if ((await idbGetAll('publishAttempts')).some((a) => a.state === 'submitting')) throw new Error('上一条仍在提交，请等待结果');
       const previous = await idbGet('publishAttempts', key);
@@ -67,27 +88,34 @@ export class Submissions {
       }
       const data = await this.publish.detectAll(tab.id);
       if (batch.mode === 'auto' && (data?.hasCaptcha || data?.loginRequired)) throw new Error('网页含验证码或登录要求，请人工处理后使用人工提交模式');
+      const anchorText = commentAnchor(rt.manual.comment, cfg.targetUrl);
+      const anchorProgress = await loadDailyProgress(cfg.projectId || cfg.targetUrl);
+      const anchorTarget = anchorProgress?.targets.find((r) => r.targetUrl === cfg.targetUrl);
+      const configuredAnchor = !!anchorTarget?.anchors?.length;
+      if (bodyLinkEnabled(rt.manual))
+        validateDailyAnchor(anchorProgress, cfg.targetUrl, anchorText);
       const before = await readFrames(tab.id, cfg.targetUrl, rt.manual.comment || '');
-      if (this.disposed || !canSubmit(st.publishBatch, cfg.targetUrl) || st.publishBatch.id !== batch.id || st.publishRuntime !== rt) throw new Error('本轮或页面已改变，未监听或点击提交');
+      if (this.disposed || !canSubmit(st.publishBatch, cfg.targetUrl, cfg.projectId || cfg.targetUrl) || st.publishBatch.id !== batch.id || st.publishRuntime !== rt) throw new Error('本轮或页面已改变，未监听或点击提交');
       attempt = { id: crypto.randomUUID(), url, targetUrl: cfg.targetUrl, taskName: cfg.name,
+        projectId: cfg.projectId || cfg.targetUrl,
         targetDomain: rt.refDomain || '', tabId: tab.id, frameId: rt.manual.frameId || 0,
         documentId: rt.manual.documentId, pageDocumentId: rt.pageDocumentId, operationId: rt.operationId,
         batchId: batch.id, mode: batch.mode, state: 'armed', armedAt: Date.now(),
-        commentText: rt.manual.comment || '', baselineMessages: before.frames.flatMap((f) => f.result.messages),
+        anchorText, commentText: rt.manual.comment || '', baselineMessages: before.frames.flatMap((f) => f.result.messages),
         baselineOtherFrames: before.frames.filter((f)=>f.frameId !== (rt.manual.frameId || 0)).reduce((n,f)=>n+f.result.matches.length,0),
         baselineMatches: before.frames.reduce((n,f) => n + f.result.matches.length, 0) };
       await idbPut('publishAttempts', attempt);
-      const watch = await this.publish.frameCall(tab.id, attempt.frameId, 'watchSubmission', { id: attempt.id, checker:checkerConfig(cfg.targetUrl,rt.manual.comment || '') }, attempt.documentId);
+      const watch = await this.publish.frameCall(tab.id, attempt.frameId, 'watchSubmission', { id: attempt.id, expectedAnchor: configuredAnchor && bodyLinkEnabled(rt.manual) ? anchorText : '', targetUrl: cfg.targetUrl, checker:checkerConfig(cfg.targetUrl,rt.manual.comment || '') }, attempt.documentId);
       if (!watch?.ok) throw new Error(watch?.error || '无法监听本条提交');
       if (batch.mode === 'auto') {
         const current = await this.publish.activeTab();
-        if (!canSubmit(st.publishBatch, cfg.targetUrl) || current?.id !== tab.id || current.url !== rt.resourceUrl) throw new Error('本轮已停止或网页已切换，未点击提交');
+        if (!canSubmit(st.publishBatch, cfg.targetUrl, cfg.projectId || cfg.targetUrl) || current?.id !== tab.id || current.url !== rt.resourceUrl) throw new Error('本轮已停止或网页已切换，未点击提交');
         // 先持久化再点击：即使导航关闭消息通道或 SW 被回收，也绝不再次发起点击。
         attempt = await idbUpdate('publishAttempts', key, (row) => row?.id === attempt.id && row.state === 'armed'
           ? { ...row, state: 'submitting', clickedAt: Date.now() } : row);
         if (!attempt || !['submitting','confirmed'].includes(attempt.state)) throw new Error('本条监听已停止，未点击提交');
         if (attempt.state === 'confirmed') return { ok: true, attempt };
-        if (!canSubmit(st.publishBatch, cfg.targetUrl) || st.publishBatch.id !== batch.id) {
+        if (!canSubmit(st.publishBatch, cfg.targetUrl, cfg.projectId || cfg.targetUrl) || st.publishBatch.id !== batch.id) {
           await this.finish(attempt, 'unknown', '提交准备期间已停止，请人工核对，未重复点击'); return { ok: true };
         }
         try {
@@ -104,6 +132,18 @@ export class Submissions {
       }
       await this.stop(e.message); throw e;
     } finally { this.armBusy = false; }
+  }
+  invalid(msg,sender) { if(this.disposed)return Promise.resolve({ok:false});return this.track(this.invalidInner(msg,sender)); }
+  async invalidInner(msg, sender) {
+    const a = (await idbGetAll('publishAttempts')).find((r) => r.id === msg.id);
+    if (!a || a.state !== 'armed' || a.tabId !== sender.tab?.id || a.frameId !== sender.frameId
+      || (a.documentId && a.documentId !== sender.documentId)) return { ok: false };
+    const st = getState(), rt = st.publishRuntime;
+    if (st.publishBatch?.id !== a.batchId || rt?.operationId !== a.operationId) return { ok: false };
+    const reason = '网页中的正文锚文本已改变，请重新生成并填表；未提交';
+    rt.uiStatus = { text: reason };
+    await this.stop(reason); await this.notify(['publishRuntime']);
+    return { ok: true };
   }
   async clickedInner(msg, sender) {
     const a = (await idbGetAll('publishAttempts')).find((r) => r.id === msg.id);
@@ -123,6 +163,12 @@ export class Submissions {
     return { ok: true };
   }
   async monitor(attempt) {
+    // 写历史后、写尝试状态前被回收时，按已落盘的提交记录收尾，不再依赖网页。
+    if (await idbGet('published', [attempt.url, attempt.targetUrl])) {
+      await this.finish(attempt, 'submitted', '恢复已保存的提交记录'); return;
+    }
+    // 人工模式只记录点击事实，由侧栏“已提交”确认后再继续，不等待外链或审核提示。
+    if (attempt.mode === 'manual') return;
     if (this.monitoring.has(attempt.id)) return;
     this.monitoring.add(attempt.id);
     try {
@@ -138,8 +184,10 @@ export class Submissions {
           if (new URL(result.top.result.url).hostname.replace(/^www\./,'') !== new URL(attempt.url).hostname.replace(/^www\./,'')) continue;
           const receipt = receiptResult(result.frames, attempt);
           const quiet = result.frames.every((f) => !f.result.lastMutation || Date.now() - f.result.lastMutation >= LIMITS.submissionQuietMs);
-          if (receipt && (receipt.status === 'failed' || (Date.now() - attempt.clickedAt >= LIMITS.submissionQuietMs && quiet && result.frames.every((f) => f.result.ready)))) {
-            await this.finish(attempt, receipt.status, receipt.reason, result); return;
+          if (receipt?.status === 'failed') { await this.finish(attempt, 'failed', receipt.reason); return; }
+          if (hasSubmissionResponse(result, attempt, receipt) && Date.now() - attempt.clickedAt >= LIMITS.submissionQuietMs
+            && quiet && result.frames.every((f) => f.result.ready && !f.result.unavailable)) {
+            await this.finish(attempt, 'submitted', '网页已完成回显且未发现明确错误，链接留存交给定时回查'); return;
           }
         } catch { /* 刷新期间注入可能失败，下次重新注入 */ }
       }
@@ -151,22 +199,20 @@ export class Submissions {
   async finishInner(attempt, status, reason, evidence = null) {
     const key = [attempt.url, attempt.targetUrl], existing = await idbGet('publishAttempts', key);
     if (existing?.id !== attempt.id || ['confirmed', 'failed', 'unknown'].includes(existing.state)) return;
-    attempt = { ...attempt, clickedAt:existing.clickedAt || attempt.clickedAt };
-    const st = getState(), accepted = ['ok', 'pending'].includes(status);
+    attempt = { ...attempt, ...existing, clickedAt:existing.clickedAt || attempt.clickedAt };
+    const anchorText = commentAnchor(attempt.commentText, attempt.targetUrl);
+    const st = getState(), accepted = ['ok', 'pending', 'submitted'].includes(status);
     if (accepted) {
-      let check = newBacklinkCheck(attempt.clickedAt);
-      if (evidence && sameBacklinkPage(evidence.top.result.url,attempt.url)) {
-        try {
-          const result = mergeFrameCheck(evidence);
-          check = { ...check, ...result, ...nextBacklinkCheck({ ...check, ...result }, Date.now()), checkedAt: Date.now() };
-        } catch { /* 评论框架不完整，保留待检查并另开文章页回查 */ }
-      }
+      status = 'submitted';
+      const check = newBacklinkCheck(attempt.clickedAt);
       await idbUpdate('published', key, (row) => row || { url: attempt.url, targetUrl: attempt.targetUrl,
+        projectId: attempt.projectId || attempt.targetUrl, submittedAt: attempt.clickedAt, anchorText,
         taskName: attempt.taskName, targetDomain: attempt.targetDomain, publishedAt: fmtDateTime(attempt.clickedAt),
         status, failReason: reason, comment: '', backlinkCheck: check });
       await this.publish.verifyResourceFromResult(attempt.url, status);
       st.publishBatch = countSubmission(st.publishBatch, attempt);
-      st.lastPublish = { url: attempt.url, targetUrl: attempt.targetUrl, taskName: attempt.taskName, publishedAt: fmtDateTime(attempt.clickedAt), status, note: '' };
+      st.lastPublish = { url: attempt.url, targetUrl: attempt.targetUrl, projectId: attempt.projectId || attempt.targetUrl,
+        taskName: attempt.taskName, publishedAt: fmtDateTime(attempt.clickedAt), status, note: '' };
     } else {
       if (st.publishBatch?.id === attempt.batchId) st.publishBatch = { ...st.publishBatch, active: false, reason };
     }
@@ -182,7 +228,11 @@ export class Submissions {
   async recover() {
     // 重启不自动启动新发布；已点击的本条只恢复探测，永不恢复点击。
     await this.stop('浏览器已重启，请显式开始新一轮');
-    for (const a of await idbGetAll('publishAttempts')) if (a.state === 'submitting') void this.monitor(a);
+    for (const a of await idbGetAll('publishAttempts')) if (a.state === 'submitting') {
+      if (await idbGet('published', [a.url, a.targetUrl])) await this.finish(a, 'submitted', '恢复已保存的提交记录');
+      else if (a.mode === 'manual') await this.finish(a, 'unknown', '浏览器重启前的人工提交尚未确认，请核对原页；未重复提交');
+      else void this.monitor(a);
+    }
   }
   async cancelArmed(tabId, operationId) {
     for (const a of await idbGetAll('publishAttempts')) if (a.state === 'armed' && a.tabId === tabId && (!operationId || a.operationId === operationId)) {

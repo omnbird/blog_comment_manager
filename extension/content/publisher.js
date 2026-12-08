@@ -124,19 +124,97 @@
     return { found: false };
   }
 
+  /** 有限读取公开评论样例，不翻页、不展开、不操作评论入口。 */
+  function commentExamples(selectors, pageUrl, limits) {
+    const seen = new Set(), samples = [];
+    const itemSelector = (selectors.commentItem || []).join(',');
+    if (!itemSelector) return samples;
+    const excluded = (selectors.commentReviewExclude || []).join(',');
+    for (const body of qa((selectors.commentBody || []).join(',')).slice(0, limits.commentLinkBodyLimit)) {
+      if (!visible(body) || (excluded && body.closest(excluded))) continue;
+      const item = body.closest(itemSelector);
+      if (!item || seen.has(item)) continue;
+      seen.add(item);
+      const localField = (list) => {
+        for(const selector of list || []) {
+          const field=qa(selector,item).find((el)=>el.closest(itemSelector)===item);
+          if(field)return field;
+        }
+        return null;
+      };
+      const name = localField([...(selectors.commentName || []),...(selectors.commentNameTextOnly || [])]);
+      const date = localField(selectors.commentDate);
+      const authorLink = firstOf(selectors.commentAuthorWebsite,item) || (name && (name.matches('a[href]') ? name : q('a[href]', name)));
+      const safeUrl = (value) => {
+        try { const u = new URL(value, location.href); return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href : ''; } catch { return ''; }
+      };
+      const links = [];
+      for (const a of qa('a[href]', body).slice(0, limits.commentLinkAnchorLimit)) {
+        if (!visible(a) || a.closest(itemSelector) !== item || a.closest((selectors.commentLinkExclude || []).join(',')) || qa('img,svg',a).length) continue;
+        const href = safeUrl(a.getAttribute('href') || '');
+        if (!href || domainOf(href) === domainOf(pageUrl || location.href)
+          || domainOf(href).endsWith('.' + domainOf(pageUrl || location.href))
+          || domainOf(pageUrl || location.href).endsWith('.' + domainOf(href))) continue;
+        const text = (a.textContent || '').trim().slice(0, limits.commentExampleTextLimit);
+        if (text) links.push({text,url:href});
+        if (links.length >= limits.commentExampleLinkLimit) break;
+      }
+      const dateRaw = date?.getAttribute('datetime') || date?.getAttribute('content') || '';
+      // 仅解析明确的 ISO 日期，页面“7 days ago”等文字只展示，不推算日期。
+      const parsed = /^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(dateRaw) ? Date.parse(dateRaw) : NaN;
+      let nameText=name?.textContent || '';
+      if(name && selectors.commentNameTextOnly?.some((selector)=>name.matches(selector))) {
+        const copy=name.cloneNode(true);qa('a',copy).forEach((node)=>node.remove());nameText=copy.textContent || '';
+      }
+      samples.push({name:nameText.trim().slice(0,limits.commentExampleTextLimit), authorUrl:authorLink ? safeUrl(authorLink.getAttribute('href') || '') : '',
+        dateText:(date?.textContent || dateRaw).trim().slice(0,limits.commentExampleTextLimit), publishedAt:Number.isFinite(parsed) ? parsed : null,
+        text:(body.textContent || '').trim().slice(0,limits.commentExampleTextLimit), links});
+    }
+    const cutoff = Date.now() - limits.commentReviewAgeDays * 86400000;
+    return samples.sort((a,b) => Number(b.publishedAt != null && b.publishedAt <= cutoff) - Number(a.publishedAt != null && a.publishedAt <= cutoff))
+      .slice(0,limits.commentExampleLimit);
+  }
+
   // ---------- detect：采集表单候选与页面信息 ----------
+
+  /** 先定位正文，找不到再清理整页；所有来源均先剔除评论和控件。 */
+  function articleContext(selectors, limits) {
+    const commentOnly = /(^|\.)blogger\.com$/i.test(location.hostname) && /^\/comment\//.test(location.pathname);
+    let excerpt = '';
+    if (!commentOnly) {
+      const excluded=(selectors.articleExclude || []).join(',');
+      for (const selector of [...(selectors.articleBody || []),...(selectors.articleFallback || [])]) {
+        for (const candidate of qa(selector)) {
+          if (!visible(candidate) || (excluded && candidate.closest(excluded))) continue;
+          const copy = candidate.cloneNode(true);
+          qa(excluded, copy).forEach((node) => node.remove());
+          const text = (copy.textContent || '').replace(/\s+/g, ' ').trim();
+          if (text.length >= limits.articleMinTextLength) { excerpt = text.slice(0, limits.articleExcerptLimit); break; }
+        }
+        if (excerpt) break;
+      }
+    }
+    const links = [...new Set((selectors.originalArticleLink || []).flatMap((selector)=>qa(selector))
+      .filter((a)=>!a.closest((selectors.commentBody || []).join(',')) && !a.closest((selectors.commentLinkExclude || []).join(',')))
+      .map((a)=>{try{const u=new URL(a.getAttribute('href'),location.href);return /^https?:$/.test(u.protocol) && !u.username && !u.password && !/(^|\.)blogger\.com$/i.test(u.hostname) && /\.html$/.test(u.pathname) ? u.href : '';}catch{return '';}}).filter(Boolean))];
+    return {excerpt,articleVerified:!!excerpt,articleUrl:commentOnly && links.length===1 ? links[0] : ''};
+  }
 
   async function detect(cfg) {
     const selectors = (cfg && cfg.selectors) || {};
     pageSelectors = selectors;
     try {
       const title = (document.querySelector('title')?.textContent || document.title || '').trim();
-      const article = q('article') || q('main') || q('.entry-content') || q('.post-content');
-      let excerpt = article ? article.innerText || '' : document.body?.innerText || '';
-      excerpt = excerpt.replace(/\s+/g, ' ').slice(0, 5000);
+      // 辅助证据失败只降级为未知，不能使已存在的表单一起消失。
+      const diagnostics = [];
+      const optional = (name,read,fallback) => {
+        try { return read(); } catch(e) { diagnostics.push(`${name}: ${String(e?.message || e)}`);return fallback; }
+      };
+      const article = optional('article',()=>articleContext(selectors,cfg?.limits || {}),{excerpt:'',articleVerified:false,articleUrl:''});
 
       const captchaSel = selectors.captcha || [];
-      const hasCaptcha = captchaSel.some((s) => q(s));
+      const captchaSolved=(selectors.captchaResponse || []).some((selector)=>qa(selector).some((el)=>!!el.value?.trim()));
+      const hasCaptcha = captchaSel.some((s) => q(s)) && !captchaSolved;
 
       // 需要「登录才能评论」的判断
       let loginRequired = !!firstOf(['p.must-log-in', '.must-log-in', '.login-required']);
@@ -144,6 +222,8 @@
         const hay = (document.body?.innerText || '').toLowerCase().slice(0, 20000);
         loginRequired = ['log in to leave a comment', 'must be logged in', '请登录后发表评论'].some((h) => hay.includes(h));
       }
+      // 验证与登录页只读返回，不聚焦、展开或标记表单。
+      if(hasCaptcha || loginRequired)return {ok:true,url:location.href,title,...article,forms:[],hasCaptcha,loginRequired,commentLinks:{found:false},commentExamples:[]};
 
       // 富文本编辑器会隐藏原 textarea，只保留 contenteditable 编辑区。
       const forms = [];
@@ -179,7 +259,9 @@
       }
       forms.sort((a, b) => (b.visible ? 1 : 0) - (a.visible ? 1 : 0));
 
-      return { ok: true, url: location.href, title, excerpt, forms: forms.slice(0, 3), hasCaptcha, loginRequired, commentLinks: commentLinkEvidence(selectors, cfg?.pageUrl, cfg?.limits || {}) };
+      const commentLinks = optional('commentLinks',()=>commentLinkEvidence(selectors,cfg?.pageUrl,cfg?.limits || {}),{found:false});
+      const examples = optional('commentExamples',()=>commentExamples(selectors,cfg?.pageUrl,cfg?.limits || {}),[]);
+      return { ok: true, url: location.href, title, ...article, forms: forms.slice(0, 3), hasCaptcha, loginRequired, commentLinks, commentExamples:examples, diagnostics };
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
     }
@@ -430,18 +512,39 @@
     const valid = validateForm({ form: lastFill.form, candidateId: lastFill.candidateId });
     if (!valid.ok) return valid;
     const btn = lastFill.submitButton, scope = lastFill.scope;
-    const clicked = () => {
+    const readComment = () => {
+      const field = q(lastFill?.form.comment, scope);
+      return field ? (field.isContentEditable ? field.innerHTML : field.value) : '';
+    };
+    const anchorValid = () => {
+      if (!cfg.expectedAnchor) return true;
+      const template = document.createElement('template');
+      template.innerHTML = readComment();
+      const normalizedUrl = (value) => {
+        try { const u = new URL(value.trim()); u.hash = ''; return u.href.replace(/\/$/, ''); } catch { return ''; }
+      };
+      const links = [...template.content.querySelectorAll('a[href]')].filter((a) => normalizedUrl(a.getAttribute('href')) === normalizedUrl(cfg.targetUrl));
+      const key = (value) => value.trim().replace(/\s+/g, ' ').toLowerCase();
+      return links.length === 1 && key(links[0].textContent) === key(cfg.expectedAnchor);
+    };
+    if (!anchorValid()) return { ok: false, error: '正文锚文本已改变，请重新准备' };
+    const clicked = (event) => {
       const w = window.__BCM_SUBMISSION__;
       if (!w || w.clicked) return;
+      if (!anchorValid()) {
+        event.preventDefault(); event.stopImmediatePropagation();
+        w.validationError = '正文锚文本已改变，请重新准备';
+        void chrome.runtime.sendMessage({ type: 'pub:submissionInvalid', id: cfg.id }).catch(() => {});
+        return;
+      }
       w.clicked = true; w.clickedAt = Date.now(); w.lastMutation = w.clickedAt;
-      const field = q(lastFill?.form.comment,scope);
-      const commentText = field ? (field.isContentEditable ? field.innerHTML : field.value) : '';
+      const commentText = readComment();
       const baseline = window.__BCM_CHECK__?.read({...cfg.checker,commentText});
       w.clickInfo={commentText,baselineMatches:baseline?.matches.length};
       void chrome.runtime.sendMessage({ type: 'pub:submissionClicked', id: cfg.id, clickedAt: w.clickedAt, ...w.clickInfo }).catch(() => {});
     };
-    const click = (e) => { if (e.target === btn || btn.contains(e.target)) clicked(); };
-    const submitted = (e) => { if (e.target === scope || scope.contains(e.target)) clicked(); };
+    const click = (e) => { if (e.target === btn || btn.contains(e.target)) clicked(e); };
+    const submitted = (e) => { if (e.target === scope || scope.contains(e.target)) clicked(e); };
     scope.addEventListener('click', click, true); scope.addEventListener('submit', submitted, true);
     const observer = new MutationObserver(() => { if (window.__BCM_SUBMISSION__) window.__BCM_SUBMISSION__.lastMutation = Date.now(); });
     observer.observe(scope.parentElement || scope, { childList: true, subtree: true, characterData: true, attributes: true });
@@ -458,6 +561,7 @@
     const form = btn.form || btn.closest('form');
     if (form && !form.checkValidity()) return { ok: false, error: '网页表单校验未通过，请人工检查' };
     btn.click();
+    if (w.validationError) return { ok: false, error: w.validationError };
     return { ok: true };
   }
 

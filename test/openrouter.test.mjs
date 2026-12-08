@@ -140,12 +140,50 @@ test('summarizeArticle 返回指定语言的标题与摘要并识别文章语言
   assert.equal(s.title, '中文标题');
   assert.equal(s.summary, '文章讲了三个要点：A、B、C。');
   assert.equal(s.language, 'English');
+  assert.equal(s.promotionAllowed,false);
+  stubFetch('{"summary":"拼字谜题规则","promotionAllowed":true}');
+  assert.equal((await summarizeArticle({title:'规则',text:'正文'})).promotionAllowed,true);
   // 模型没给 title 时回退原标题
   stubFetch('{"title":"","summary":"摘要"}');
   const s2 = await summarizeArticle({ title: 'Orig', text: 'x' });
   assert.equal(s2.title, 'Orig');
   stubFetch('{"title":"t","summary":"  "}');
   await assert.rejects(summarizeArticle({ title: 't', text: 'x' }), /摘要为空/);
+});
+
+test('正文主题限制禁止不相关提及，相关主题最多一次，包含强制链接替换后的重复', async () => {
+  const {generateComment} = await import('../extension/lib/openrouter.js');
+  const article = {title:'文章',text:'正文'};
+  const options = {targetUrl:'https://mine.example',configuredAnchors:['My Brand'],anchorText:'My Brand',linkMethod:'plain_text'};
+  stubFetch('只讨论文章的具体例子。');
+  assert.equal(await generateComment(article,{...options,promotionAllowed:false}),'只讨论文章的具体例子。');
+  stubFetch('这里可以提到 My Brand。');
+  await assert.rejects(generateComment(article,{...options,promotionAllowed:false}),/主题或锚文本次数/);
+  assert.equal(await generateComment(article,{...options,promotionAllowed:true}),'这里可以提到 My Brand。');
+  stubFetch('My Brand 和 My Brand。');
+  await assert.rejects(generateComment(article,options),/主题或锚文本次数/);
+  stubFetch('My Brand 和 {{LINK:其他词}}。');
+  await assert.rejects(generateComment(article,{...options,linkMethod:'comment_body'}),/评论未带链接/);
+});
+
+test('自然关联判断使用网站真实介绍，普通文本评论也能获得网站用途依据',async()=>{
+  const {summarizeArticle,generateComment}=await import('../extension/lib/openrouter.js');
+  const requests=[];
+  globalThis.fetch=async(_url,init)=>{
+    const body=JSON.parse(init.body);requests.push(body);
+    const content=body.messages[0].content.includes('文章摘要助手')
+      ? JSON.stringify({summary:'文章讲商务着装',language:'中文',promotionAllowed:true,promotionBridge:'忙碌工作后的放松休息'})
+      : '文章的着装建议很实用。工作间隙也可用 Quiet Space 的静态影像放松一下。';
+    return {ok:true,json:async()=>({choices:[{message:{content}}]})};
+  };
+  const cfg={targetUrl:'https://quiet.example',siteIntro:'以静态影像帮助放松',mainKeyword:'放松'};
+  const article=await summarizeArticle({title:'商务着装',text:'文章正文',...cfg});
+  assert.equal(article.promotionAllowed,true);assert.equal(article.promotionBridge,'忙碌工作后的放松休息');
+  const comment=await generateComment({title:'商务着装',text:article.summary},{...cfg,linkMethod:'plain_text',anchorText:'Quiet Space',configuredAnchors:['Quiet Space'],promotionBridge:article.promotionBridge});
+  assert.equal(comment.includes('<a'),false);assert.equal(comment.includes('Quiet Space'),true);
+  assert.ok(requests[0].messages[1].content.includes(cfg.siteIntro));
+  assert.ok(requests[1].messages[0].content.includes(cfg.siteIntro));
+  assert.ok(requests[1].messages[0].content.includes('先回应文章'));
 });
 
 test('generateComment 评论语言跟随文章语言', async () => {
@@ -322,4 +360,34 @@ test('带链接评论允许品牌锚文本，实际地址仍是当前项目网�
   assert.match(system, /不要求出现在锚文本中/);
   assert.match(system, /必须且仅一次/);
   assert.doesNotMatch(system, /a quick browser game|a short puzzle break|不使用网站名|链接必须与文章正文有真实交集/);
+});
+
+test('配置锚文本逐字输出，模型改词也不能改变配置，裸网址作为锚文本保留', async () => {
+  const {generateComment}=await import('../extension/lib/openrouter.js');
+  stubFetch('That distinction helps explain the example. {{LINK:模型擅自改词}}');
+  const out=await generateComment({title:'Example',text:'Details'}, {targetUrl:'https://hintanswer.com/hints',anchorText:'spelling bee hints'});
+  assert.ok(out.includes('>spelling bee hints</a>')); assert.ok(!out.includes('模型擅自改词'));
+  const bare=await generateComment({}, {targetUrl:'https://hintanswer.com',anchorText:'https://hintanswer.com'});
+  assert.ok(bare.includes('>https://hintanswer.com</a>'));
+  stubFetch('A useful distinction. {{LINK:}}');
+  const empty=await generateComment({}, {targetUrl:'https://hintanswer.com',anchorText:'hintanswer'});
+  assert.ok(empty.includes('>hintanswer</a>')); assert.ok(!empty.includes('{{LINK'));
+});
+
+test('配置锚文本时拒绝额外链接和多个占位符，最多重试一次', async () => {
+  const {generateComment,buildCommentWithLink}=await import('../extension/lib/openrouter.js');
+  for (const text of ['{{LINK:a}} {{LINK:b}}', '{{LINK:a}} <a href="https://other.example">extra</a>']) {
+    stubFetch(text);
+    await assert.rejects(generateComment({}, {targetUrl:'https://hintanswer.com',anchorText:'hintanswer'}),/占位符/);
+  }
+  const safe=buildCommentWithLink('{{LINK:other}}','https://example.com/?a=1&b=2','fallback','brand & "name"');
+  assert.ok(safe.includes('>brand &amp; &quot;name&quot;</a>'));
+});
+
+
+test('身份生成保留已选品牌名字，忽略模型返回的随机人名，邮箱仍按原流程生成',async()=>{
+  const {generateIdentity}=await import('../extension/lib/openrouter.js');
+  stubFetch(JSON.stringify({name:'Random Reader',email:'reader@example.com'}));
+  const identity=await generateIdentity({title:'Example',text:'Details',name:'hint answer'});
+  assert.equal(identity.name,'hint answer');assert.equal(identity.email,'reader@example.com');
 });

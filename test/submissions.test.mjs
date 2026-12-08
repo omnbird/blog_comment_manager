@@ -27,16 +27,16 @@ test('默认本轮十条，显式选模式；无效范围拒绝',async()=>{
   await assert.rejects(controller.start('auto',101),/无效/);
   await assert.rejects(controller.start('invalid',10),/无效/);
 });
-test('待审核也计数，达到上限停住，迟到的同一结果不重复入库或计数',async()=>{
+test('提交不区分成功或待审核，达到上限停住，迟到的同一结果不重复入库或计数',async()=>{
   await controller.start('manual',1);const a=attempt();await idbPut('publishAttempts',a);
   await controller.finish(a,'pending','等待审核');
   const st=getState(),row=await idbGet('published',[a.url,targetUrl]);
   assert.equal(st.publishBatch.completed,1);assert.equal(st.publishBatch.active,false);
-  assert.equal(row.status,'pending');assert.equal(row.backlinkCheck.publishedAt,a.clickedAt);
+  assert.equal(row.status,'submitted');assert.equal(row.backlinkCheck.publishedAt,a.clickedAt);
   assert.equal((await idbGet('publishAttempts',[a.url,targetUrl])).state,'confirmed');
   await controller.finish(a,'ok','迟到');
   assert.equal(st.publishBatch.completed,1);assert.equal((await idbGetAll('published')).length,1);
-  assert.equal((await idbGet('published',[a.url,targetUrl])).status,'pending');
+  assert.equal((await idbGet('published',[a.url,targetUrl])).status,'submitted');
 });
 test('结果未知或失败只保存尝试，不冒充成功发布；本轮暂停',async()=>{
   for(const status of ['unknown','failed']){
@@ -112,4 +112,46 @@ test('人工修改网页中的正文后，点击通知更新探测正文和基�
   await controller.clicked({id:a.id,commentText:'用户修改的新正文',baselineMatches:0,clickedAt:Date.now()},sender);
   await controller.clicked({id:a.id,commentText:'重复迟到旧通知',baselineMatches:20,clickedAt:Date.now()},sender);
   const row=await idbGet('publishAttempts',[a.url,targetUrl]);assert.equal(row.commentText,'用户修改的新正文');assert.equal(row.baselineMatches,2);
+});
+test('重启前未人工确认的点击转未知，不计数、不重投，也不留下永久提交锁',async()=>{
+  await controller.start('manual',10);
+  const a={...attempt(),mode:'manual'}; await idbPut('publishAttempts',a);
+  await controller.recover();
+  assert.equal((await idbGet('publishAttempts',[a.url,targetUrl])).state,'unknown');
+  assert.equal((await idbGetAll('published')).length,0);
+  assert.equal(getState().publishBatch.completed,0);
+  await controller.start('manual',10);
+  assert.ok(calls.every((c)=>c[2]!=='submitPrepared'));
+});
+test('提交历史已落盘但尝试状态未收尾，重启恢复确认且不重复计数',async()=>{
+  await controller.start('manual',10);
+  const a={...attempt(),mode:'manual'}; await idbPut('publishAttempts',a);
+  await idbPut('published',{url:a.url,targetUrl,projectId:targetUrl,status:'submitted',submittedAt:a.clickedAt,comment:'原备注'});
+  await controller.recover();
+  assert.equal((await idbGet('publishAttempts',[a.url,targetUrl])).state,'confirmed');
+  assert.equal((await idbGetAll('published')).length,1);
+  assert.equal((await idbGet('published',[a.url,targetUrl])).comment,'原备注');
+  assert.equal(getState().publishBatch.completed,1);
+});
+
+test('提交收尾使用持久化的实际正文记锚文本，重启旧快照不能覆盖点击证据',async()=>{
+  await controller.start('manual',10);
+  const old={...attempt(),commentText:`<a href="${targetUrl}">old</a>`};
+  await idbPut('publishAttempts',{...old,commentText:`<a href="${targetUrl}\n">hint &amp; answer</a>`});
+  await controller.finish(old,'submitted','人工确认');
+  assert.equal((await idbGet('published',[old.url,targetUrl])).anchorText,'hint & answer');
+  await controller.finish(old,'submitted','重复确认');
+  assert.equal((await idbGetAll('published')).length,1);
+});
+
+test('网页锚文本校验失败只接受本条框架通知，暂停而不记提交',async()=>{
+  await controller.start('manual',10);
+  const a={...attempt(),state:'armed'}; await idbPut('publishAttempts',a);
+  getState().publishRuntime={operationId:a.operationId,stage:'awaiting_review'};
+  assert.equal((await controller.invalid({id:a.id},{tab:{id:99},frameId:2,documentId:'doc'})).ok,false);
+  assert.equal(getState().publishBatch.active,true);
+  assert.equal((await controller.invalid({id:a.id},{tab:{id:4},frameId:2,documentId:'doc'})).ok,true);
+  assert.equal(getState().publishBatch.active,false);
+  assert.equal((await idbGet('publishAttempts',[a.url,targetUrl])).state,'cancelled');
+  assert.equal((await idbGetAll('published')).length,0);
 });

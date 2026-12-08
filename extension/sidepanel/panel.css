@@ -16,6 +16,17 @@
   background: var(--surface);
 }
 
+/* 每日计划沿用工作台的表单、颜色和间距，不新增独立视觉体系。 */
+.target-progress p { display:flex; justify-content:space-between; gap:12px; font-size:12px; color:var(--muted); }
+.target-progress span { min-width:0; overflow-wrap:anywhere; }
+.target-progress strong { flex:none; font-variant-numeric:tabular-nums; }
+.daily-targets { display:grid; gap:16px; margin-top:24px; }
+.daily-target-row { display:grid; grid-template-columns:minmax(0,1fr) 84px; align-items:start; gap:8px 12px; padding-bottom:16px; border-bottom:1px solid var(--line); }
+.daily-target-row label { min-width:0; margin:0; font-size:13px; }
+.daily-target-row input { width:100%; margin-top:8px; }
+.daily-target-row button { grid-column:1/-1; justify-self:start; }
+.check-row p { overflow-wrap:anywhere; }
+
 * {
   box-sizing: border-box;
 }
@@ -339,6 +350,16 @@ main {
 .project-bottom {
   margin-top: 12px;
 }
+
+.project-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+
+.comment-review { padding:12px; margin-bottom:16px; border:1px solid var(--line); border-radius:8px; background:var(--wash); }
+.comment-review article { border-top:1px solid var(--line); margin-top:8px; padding-top:8px; font-size:12px; overflow-wrap:anywhere; }
+.comment-review .action-row { margin-top:12px; flex-wrap:wrap; }
 
 .project-bottom p {
   font-size: 12px;
@@ -1223,3 +1244,18 @@ footer .text-button,footer select {
 .check-row a { color: var(--accent); }
 .check-row input { margin: 8px 0; }
 .check-row .action-row { flex-wrap: wrap; }
+
+.daily-target-row .anchor-config { grid-column:1/-1; }
+.daily-target-row textarea { width:100%; margin-top:8px; resize:vertical; }
+
+#app-footer { flex-wrap:wrap; }
+#scheduled-list p { overflow-wrap:anywhere; }
+
+.anchor-tags { display:flex; flex-wrap:wrap; gap:6px; list-style:none; padding:0; margin:8px 0; }
+.anchor-tags:empty { display:none; }
+.anchor-tags li { display:flex; align-items:center; min-width:0; max-width:100%; gap:6px; border:1px solid var(--line); border-radius:14px; padding:3px 8px; background:var(--wash); font-size:12px; }
+.anchor-tags span { min-width:0; overflow-wrap:anywhere; }
+.daily-target-row .anchor-tags button { flex:none; grid-column:auto; border:0; background:transparent; color:var(--muted); padding:2px 4px; cursor:pointer; }
+.anchor-add { display:flex; align-items:center; gap:8px; }
+.daily-target-row .anchor-add input { min-width:0; flex:1; margin-top:8px; }
+.daily-target-row .anchor-add button { flex:none; grid-column:auto; margin-top:8px; }

@@ -48,7 +48,10 @@
       });
     const matches = needle.length >= 20 ? comments.filter((s) => s.includes(needle)) : [];
     const watch = window.__BCM_SUBMISSION__;
+    const unavailable = [...document.querySelectorAll(cfg.selectors.unavailable || 'input[type="password"]')].some(visible)
+      || (cfg.selectors.unavailableHints || []).some((hint) => flat(document.body?.innerText).toLowerCase().includes(hint));
     return { ok: true, url: location.href, links, pageIndexable, messages, matches,
+      unavailable,
       ready: document.readyState === 'complete', lastMutation: watch?.lastMutation || 0,
       invalid: !!document.querySelector('form :invalid'),
       frameToken, frameRefs: [...document.querySelectorAll(cfg.selectors.commentFrames)].map((f) => {
@@ -57,15 +60,16 @@
       }) };
   }
   async function settled(cfg) {
+    let settleTimedOut = false;
     await new Promise((resolve) => {
       let quiet;
       const done = () => { clearTimeout(quiet); clearTimeout(cap); observer.disconnect(); resolve(); };
       const change = () => { clearTimeout(quiet); quiet = setTimeout(done, cfg.quietMs); };
       const observer = new MutationObserver(change);
       observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
-      const cap = setTimeout(done, cfg.maxMs); change();
+      const cap = setTimeout(() => { settleTimedOut = true; done(); }, cfg.maxMs); change();
     });
-    return read(cfg);
+    return { ...read(cfg), settleTimedOut };
   }
   window.__BCM_CHECK__ = { read, settled, announce };
 })();

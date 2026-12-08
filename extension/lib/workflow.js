@@ -23,10 +23,25 @@ export function missingPublishSteps(manual = {}, onlyStep = null) {
   return steps;
 }
 
+/** 人工确认品牌策略后从身份准备继续，不重跑会再次改变证据的前置扫描。 */
+export function resumePublishSteps(manual = {}) {
+  const steps=['prepareIdentity'];
+  if(manual.formKind !== 'profile' && !manual.manualCommentOnly) {
+    if(!manual.summary || !manual.sumTitle)steps.push('summarize');
+    if(!manual.comment)steps.push('genComment');
+  }
+  steps.push('fill');return steps;
+}
+
 export function homeNextAction(snapshot) {
   const count = snapshot?.resources?.length || 0;
   if (!count) return 'import';
   if (!/^https?:\/\//i.test(snapshot?.assistantTask?.targetUrl || '')) return 'task';
   if (!snapshot?.settings?.hasKey) return 'key';
   return 'publish';
+}
+
+/** 正文链接必须同时具备已加载评论证据与本条用户许可。 */
+export function bodyLinkEnabled(manual = {}) {
+  return manual.formKind !== 'profile' && manual.commentLinks?.found === true && manual.includeBodyLink === true && manual.promotionAllowed !== false;
 }

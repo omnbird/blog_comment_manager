@@ -37,6 +37,7 @@ globalThis.chrome = {
 let idbPutAll, idbGetAll, getState, resetStatsRefreshDebounce;
 const sendMsg = (msg) => new Promise((resolve) => listeners.onMessage(msg, {}, resolve));
 
+
 before(async () => {
   ({ resetStatsRefreshDebounce } = await import('../extension/background/service-worker.js'));
   ({ idbPutAll, idbGetAll } = await import('../extension/lib/idb.js'));
@@ -230,7 +231,7 @@ test('getSnapshot：publish 携带助手页所需的扩展字段（refDomain/uiS
   assert.deepEqual(p.manual, {
     sumTitle: '标题', summary: '摘要', artLang: '中文',
     comment: '评论内容', translation: '译文',
-    formDetected: false, formKind: '', commentPolicy: '', name: 'Nick', email: 'nick@x.com',
+    formDetected: false, formKind: '', commentPolicy: '', bodyLinkAvailable:false, includeBodyLink:false, name: 'Nick', email: 'nick@x.com',
   });
   assert.equal(typeof res.snapshot.settings.aiTimeoutMs, 'number'); // 助手页步骤按钮看门狗用
   // publishRuntime 为 null 时 publish 为 null（现有行为）
@@ -502,4 +503,219 @@ test('手动新增 URL 默认待验证并加入项目队列，保留原失效链
   for(const invalid of ['','example.com','javascript:alert(1)','https://user:pass@example.com']) {
     assert.equal((await sendMsg({type:'addResourceUrl',url:invalid})).code,'resourceUrlInvalid');
   }
+});
+
+test('每日计划与已提交：多内页归同一项目，人工确认不等待链接，也不自动验证资源', async () => {
+  const { localDay } = await import('../extension/lib/daily-plan.js');
+  const { idbGet, idbPut } = await import('../extension/lib/idb.js');
+  const home='https://daily-plan.example', inner=home+'/tool', url='https://daily-resource.example/article', date=localDay();
+  let r=await sendMsg({type:'saveProject',name:'每日计划测试',targetUrl:home});
+  assert.equal(r.ok,true); assert.equal(r.snapshot.dailyPlan.total,10);
+  r=await sendMsg({type:'dailyPlan:save',projectId:home,date,targets:[{targetUrl:home,count:18},{targetUrl:inner,count:1},{targetUrl:home+'/other',count:1}]});
+  assert.equal(r.ok,true); assert.equal(r.snapshot.dailyPlan.total,20);
+  assert.equal((await sendMsg({type:'dailyPlan:get',date:'2026-02-30'})).ok,false);
+  await idbPutAll('analysis',[{targetDomain:'peer-a',url,status:'ready',annotations:{verification:'unverified'}},
+    {targetDomain:'peer-b',url,status:'ready'},{targetDomain:'peer-a',url:url+'/keep',status:'ready'}]);
+  await idbPutAll('backlinks',[{targetDomain:'peer-a',url},{targetDomain:'peer-b',url}]);
+  r=await sendMsg({type:'dailyPlan:selectTarget',projectId:home,targetUrl:inner,url});
+  assert.equal(r.ok,true); assert.equal(r.snapshot.assistantTask.projectId,home);
+  assert.equal(r.snapshot.assistantTask.targetUrl,inner);
+  // 模拟持久化的人工点击状态，不读取或模拟网页 DOM。
+  await idbPut('publishAttempts',{id:'daily-manual',url,targetUrl:inner,projectId:home,mode:'manual',state:'submitting',tabId:12});
+  getState().publishRuntime={sourceUrl:url,resourceUrl:url,tabId:12,stage:'awaiting_review',manual:{comment:'准备的评论'}};
+  const query=chrome.tabs.query;
+  chrome.tabs.query=async()=>[{id:12,url:url+'/thanks'}];
+  try {
+    r=await sendMsg({type:'pub:markSubmitted',resourceUrl:url,expectedTabId:12,expectedTargetUrl:inner,note:'人工提交'});
+    assert.equal(r.ok,true,JSON.stringify(r));
+    assert.equal(r.snapshot.dailyPlan.done,1);
+    assert.equal(r.snapshot.dailyPlan.targets.find((t)=>t.targetUrl===inner).remaining,0);
+    const row=await idbGet('published',[url,inner]);
+    assert.equal(row.status,'submitted'); assert.equal(row.projectId,home);
+    assert.equal(row.backlinkCheck.status,'pending');
+    assert.equal(row.backlinkCheck.nextCheckAt-row.submittedAt,86400000);
+    assert.equal((await idbGet('analysis',['peer-a',url])).annotations.verification,'unverified');
+    assert.equal((await idbGet('publishAttempts',[url,inner])).state,'confirmed');
+    assert.equal((await sendMsg({type:'pub:markSubmitted',resourceUrl:url,expectedTabId:12,expectedTargetUrl:inner})).ok,false);
+  } finally { chrome.tabs.query=query; }
+  r=await sendMsg({type:'selectProject',id:home});
+  assert.equal(r.snapshot.projectHistory.some((p)=>p.url===url && p.targetUrl===inner),true);
+  assert.equal(r.snapshot.dailyPlan.done,1);
+  assert.equal((await sendMsg({type:'getBatchQueue'})).resources.some((row)=>row.url===url),false,'换目标后不能再次评论同一来源页');
+  // 只删除这个来源页面的全部归档，保留同域其他页面和提交历史。
+  r=await sendMsg({type:'deleteLibraryResource',url}); assert.equal(r.ok,true);
+  assert.equal((await idbGetAll('analysis')).some((row)=>row.url===url),false);
+  assert.equal((await idbGetAll('backlinks')).some((row)=>row.url===url),false);
+  assert.equal((await idbGetAll('analysis')).some((row)=>row.url===url+'/keep'),true);
+  assert.ok(await idbGet('published',[url,inner])); assert.equal(r.snapshot.dailyPlan.done,1);
+  r=await sendMsg({type:'dailyPlan:save',projectId:home,date,targets:[{targetUrl:home,count:3}]});
+  assert.equal(r.ok,true); assert.equal(r.snapshot.dailyPlan.done,1); assert.equal(r.snapshot.dailyPlan.remaining,2);
+  const tomorrow=localDay(Date.now()+86400000);
+  const nextDay = await sendMsg({type:'dailyPlan:get',date:tomorrow});
+  assert.equal(nextDay.plan.targets[0].count,3);
+  assert.equal(nextDay.progress.done,0);
+  assert.equal(nextDay.progress.remaining,3);
+});
+test('昨天失败后重新加入，今天未开始批次的人工提交按今天计数并排24小时回查', async () => {
+  const { idbPut, idbGet } = await import('../extension/lib/idb.js');
+  const home='https://retry-date.example',url='https://retry-resource.example/post',oldTime=Date.now()-86400000;
+  await sendMsg({type:'saveProject',name:'跨日重试',targetUrl:home});
+  await idbPut('projectSkips',{projectId:home,targetUrl:home,url,status:'failed',skippedAt:oldTime});
+  await idbPut('publishAttempts',{id:'old-failed',url,projectId:home,targetUrl:home,state:'failed',mode:'manual',
+    operationId:'yesterday',clickedAt:oldTime,tabId:31,batchId:'old-batch'});
+  assert.equal((await sendMsg({type:'project:retry',targetUrl:home,url})).ok,true);
+  assert.equal((await idbGet('publishAttempts',[url,home])).state,'cancelled');
+  getState().publishRuntime={sourceUrl:url,resourceUrl:url,tabId:31,operationId:'today',stage:'awaiting_review',manual:{}};
+  const query=chrome.tabs.query;chrome.tabs.query=async()=>[{id:31,url}];
+  const before=Date.now();
+  try {
+    const r=await sendMsg({type:'pub:markSubmitted',resourceUrl:url,expectedTabId:31,expectedTargetUrl:home,expectedProjectId:home});
+    assert.equal(r.ok,true,JSON.stringify(r));assert.equal(r.snapshot.dailyPlan.done,1);
+    const row=await idbGet('published',[url,home]);
+    assert.ok(row.submittedAt>=before);assert.equal(row.backlinkCheck.nextCheckAt,row.submittedAt+86400000);
+    assert.equal((await idbGet('publishAttempts',[url,home])).clickedAt,row.submittedAt);
+  } finally {chrome.tabs.query=query;}
+});
+
+test('每日锚文本配置通过消息保存并回读，人工提交沿用实际点击词且累计到快照', async () => {
+  const {localDay}=await import('../extension/lib/daily-plan.js');
+  const {idbPut,idbGet}=await import('../extension/lib/idb.js');
+  const home='https://anchors-plan.example',inner=home+'/answers',date=localDay(),url='https://anchors-blog.example/post';
+  let r=await sendMsg({type:'saveProject',name:'锚文本计划',targetUrl:home});
+  assert.equal(r.ok,true);
+  const targets=[{targetUrl:home,count:3,anchors:[home],brandAnchors:['hint answer','hintanswer'],brandPercent:51},
+    {targetUrl:inner,count:2,anchors:['spelling bee answers today']}];
+  r=await sendMsg({type:'dailyPlan:save',projectId:home,date,targets});
+  assert.equal(r.ok,true,JSON.stringify(r));
+  const saved=await sendMsg({type:'dailyPlan:get',date});
+  assert.deepEqual(saved.plan.targets[0].anchors,[home,'hint answer','hintanswer']);
+  assert.equal('brandPercent' in saved.plan.targets[0],false);
+  await sendMsg({type:'dailyPlan:selectTarget',projectId:home,targetUrl:inner,url});
+  await idbPut('publishAttempts',{id:'anchor-click',url,targetUrl:inner,projectId:home,mode:'manual',state:'submitting',
+    tabId:12,clickedAt:Date.now(),commentText:`<a href="${inner}\n">spelling bee answers today</a>`});
+  getState().publishRuntime={sourceUrl:url,resourceUrl:url,tabId:12,stage:'awaiting_review',manual:{comment:'旧生成内容'}};
+  const query=chrome.tabs.query;
+  chrome.tabs.query=async()=>[{id:12,url:url+'/thanks'}];
+  try {
+    r=await sendMsg({type:'pub:markSubmitted',resourceUrl:url,expectedTabId:12,expectedTargetUrl:inner});
+    assert.equal(r.ok,true,JSON.stringify(r));
+    assert.equal((await idbGet('published',[url,inner])).anchorText,'spelling bee answers today');
+    assert.equal(r.snapshot.dailyPlan.anchorCounts['spelling bee answers today'],1);
+    assert.equal(r.snapshot.dailyPlan.targets.find((t)=>t.targetUrl===inner).anchorDone,1);
+  } finally { chrome.tabs.query=query; }
+});
+
+test('定时任务入口读取真实 Chrome alarm 和持久排期，展示全项目且不触发执行',async()=>{
+  const {idbPut}=await import('../extension/lib/idb.js');
+  const home='https://scheduled.example',targetUrl=home+'/page',url='https://scheduled-blog.example/post';
+  const at=Date.now()+86400000;
+  await idbPut('projects',{id:home,name:'定时项目',targetUrl:home});
+  await idbPut('published',{url,targetUrl,projectId:home,backlinkCheck:{publishedAt:Date.now(),nextCheckAt:at,firstChecked:false,error:''}});
+  const get=chrome.alarms.get,create=chrome.alarms.create;let created=0;
+  chrome.alarms.create=()=>{created++;};
+  chrome.alarms.get=async(name)=>{assert.equal(name,'bcm-backlink-checks');return {scheduledTime:at-1000};};
+  try {
+    let result=await sendMsg({type:'scheduledTasks:get'});
+    assert.equal(result.ok,true);assert.equal(result.scheduler.registered,true);assert.equal(result.scheduler.nextWakeAt,at-1000);
+    const task=result.tasks.find((r)=>r.url===url);
+    assert.equal(task.targetUrl,targetUrl);assert.equal(task.projectName,'定时项目');assert.equal(task.state,'waiting');
+    chrome.alarms.get=async()=>undefined;
+    result=await sendMsg({type:'scheduledTasks:get'});assert.equal(result.scheduler.registered,false);
+    chrome.alarms.get=async()=>{throw new Error('不可读取');};
+    result=await sendMsg({type:'scheduledTasks:get'});assert.equal(result.scheduler.registered,null);
+    assert.equal(created,0);
+  } finally {chrome.alarms.get=get;chrome.alarms.create=create;}
+});
+
+
+test('品牌昵称人工确认绑定当前页面和样例，提交中拒绝，保留身份并清除旧正文',async()=>{
+  const {idbClear,idbPut} = await import('../extension/lib/idb.js');
+  const {PublishAssistant} = await import('../extension/background/publish.js');
+  await idbClear('publishAttempts');
+  const st=getState(),home='https://review-home.example',url='https://review-page.example/post';
+  st.assistantTask={projectId:home,targetUrl:home};
+  const identity={name:'品牌',email:'brand@example.com'};
+  const rt={tabId:35,resourceUrl:url,manual:{commentReview:{status:'insufficient',fingerprint:'evidence-one',samples:[],authorBrands:[],bodyBrands:[],oldCount:0},identity,comment:'旧正文'}};
+  st.publishRuntime=rt;
+  const pageState=PublishAssistant.prototype.pageState;
+  let documentId='doc-one';
+  PublishAssistant.prototype.pageState=async()=>({url,documentId});
+  const message={type:'pub:acceptCommentReview',expectedTabId:35,resourceUrl:url,targetUrl:home,expectedDocumentId:'doc-one',fingerprint:'evidence-one'};
+  try {
+    assert.equal((await sendMsg({...message,fingerprint:'old-evidence'})).ok,false);
+    assert.equal((await sendMsg({...message,expectedTabId:36})).ok,false);
+    documentId='doc-two';assert.equal((await sendMsg(message)).ok,false);
+    documentId='doc-one';
+    await idbPut('publishAttempts',{url,targetUrl:home,state:'submitting'});
+    assert.equal((await sendMsg(message)).ok,false);
+    await idbClear('publishAttempts');
+    const result=await sendMsg(message);
+    assert.equal(result.ok,true);assert.equal(rt.manual.commentReview.accepted,true);
+    assert.equal(result.snapshot.publish.manual.commentReview.accepted,true);
+    assert.deepEqual(rt.manual.identity,identity);assert.equal(rt.manual.comment,null);
+  } finally {PublishAssistant.prototype.pageState=pageState;st.publishRuntime=null;await idbClear('publishAttempts');}
+});
+
+test('正文链接开关要求页面匹配与评论证据，清除旧草稿并阻止修改正在提交的内容',async()=>{
+  const {idbClear,idbPut}=await import('../extension/lib/idb.js');
+  await idbClear('publishAttempts');
+  const st=getState(),home='https://body-toggle.example',url='https://body-blog.example/post';
+  st.assistantTask={projectId:home,targetUrl:home};
+  const rt={tabId:25,resourceUrl:url,stage:'awaiting_review',manual:{formKind:'blog_comment',commentLinks:{found:false},comment:'old',translation:'旧译文'}};
+  st.publishRuntime=rt;
+  const message={type:'pub:setBodyLink',enabled:true,expectedTabId:25,resourceUrl:url,targetUrl:home};
+  assert.equal((await sendMsg(message)).ok,false);
+  rt.manual.commentLinks.found=true;
+  assert.equal((await sendMsg({...message,expectedTabId:26})).ok,false);
+  let result=await sendMsg({...message,enabled:false});
+  assert.equal(result.ok,true);assert.equal(rt.manual.includeBodyLink,false);assert.equal(rt.manual.comment,null);
+  assert.equal(result.snapshot.publish.manual.bodyLinkAvailable,true);assert.equal(result.snapshot.publish.manual.includeBodyLink,false);
+  assert.equal(rt.stage,'awaiting_steps');
+  result=await sendMsg(message);assert.equal(result.ok,true);assert.equal(rt.manual.includeBodyLink,true);
+  await idbPut('publishAttempts',{url,targetUrl:home,state:'submitting'});
+  assert.equal((await sendMsg({...message,enabled:false})).ok,false);
+  assert.equal(rt.manual.includeBodyLink,true);
+  await idbClear('publishAttempts');st.publishRuntime=null;
+});
+
+test('每日锚文本保存后重载小状态仍从 IDB 恢复，次日沿用并保持内页词组',async()=>{
+  const {localDay}=await import('../extension/lib/daily-plan.js');
+  const {load}=await import('../extension/lib/storage.js');
+  const home='https://anchor-reload.example',inner=home+'/hints',date=localDay();
+  await sendMsg({type:'saveProject',name:'重载词组',targetUrl:home});
+  const targets=[{targetUrl:home,count:3,anchors:['Home Brand','Other Brand']},{targetUrl:inner,count:2,anchors:['Inner Anchor']}];
+  assert.equal((await sendMsg({type:'dailyPlan:save',projectId:home,date,targets})).ok,true);
+  const st=getState();st.loaded=false;st.assistantTask={};st.publishRuntime=null;
+  await load();
+  assert.deepEqual((await sendMsg({type:'dailyPlan:get',date})).plan.targets,targets);
+  const tomorrow=localDay(Date.now()+86400000);
+  assert.deepEqual((await sendMsg({type:'dailyPlan:get',date:tomorrow})).plan.targets,targets);
+});
+
+test('删除资源真实移除全部来源归档，重新读取和重载后仍不存在，历史和同域其他页保留',async()=>{
+  const {idbPut,idbGet}=await import('../extension/lib/idb.js');
+  const {load}=await import('../extension/lib/storage.js');
+  const home='https://delete-proof-project.example',url='https://delete-proof-resource.example/post',other=url+'/other';
+  await sendMsg({type:'saveProject',name:'删除检查',targetUrl:home});
+  for(const store of ['analysis','backlinks'])await idbPutAll(store,[
+    {targetDomain:'peer-one.example',url,status:'ready'},
+    {targetDomain:'peer-two.example',url,status:'ready'},
+    {targetDomain:'peer-one.example',url:other,status:'ready'},
+  ]);
+  await idbPut('published',{url,targetUrl:home,projectId:home,submittedAt:Date.now(),status:'submitted'});
+  await idbPut('publishAttempts',{url,targetUrl:home,state:'submitting'});
+  assert.equal((await sendMsg({type:'deleteLibraryResource',url})).ok,false);
+  assert.ok(await idbGet('analysis',['peer-one.example',url]));
+  await idbPut('publishAttempts',{url,targetUrl:home,state:'confirmed'});
+  const removed=await sendMsg({type:'deleteLibraryResource',url});assert.equal(removed.ok,true);
+  for(const store of ['analysis','backlinks']){
+    assert.equal((await idbGetAll(store)).some((r)=>r.url===url),false);
+    assert.ok(await idbGet(store,['peer-one.example',other]));
+  }
+  assert.equal((await sendMsg({type:'getLibraryResources'})).resources.some((r)=>r.url===url),false);
+  const st=getState();st.loaded=false;await load();
+  const refreshed=await sendMsg({type:'getSnapshot'});
+  assert.equal(refreshed.snapshot.resources.some((r)=>r.url===url),false);
+  assert.equal(refreshed.snapshot.dailyPlan.done,1);
+  assert.ok(await idbGet('published',[url,home]));assert.ok(await idbGet('publishAttempts',[url,home]));
 });

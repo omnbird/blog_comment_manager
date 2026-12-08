@@ -1,7 +1,7 @@
 /** 本地回查队列：只打开普通博客页面，串行跨框架读取；Google 查询仅由面板打开。 */
 import { idbGet, idbGetAll, idbUpdate } from '../lib/idb.js';
 import { LIMITS, BACKLINK_SELECTORS, PUBLISH_SELECTORS } from '../lib/config.js';
-import { pageUrl, relType, nextBacklinkCheck, sameBacklinkPage } from '../lib/backlink-log.js';
+import { pageUrl, relType, nextBacklinkCheck, applyBacklinkEvidence, sameBacklinkPage } from '../lib/backlink-log.js';
 import { waitTabComplete } from '../lib/util.js';
 import { getState, save } from '../lib/storage.js';
 
@@ -27,6 +27,9 @@ export function mergeFrameCheck({ frames, top }) {
   const links = frames.flatMap((f) => f.result.links.map((a) => ({ ...a, frameId: f.frameId, frameUrl: f.result.url })));
   // iframe 尚未加载或没有注入结果时，不把缺失的结果冒充 hidden。
   const missingFrame = frames.some((f) => (f.result.frameRefs || []).some((token) => !token || !frames.some((other) => other.result.frameToken === token)));
+  if (!links.length && frames.some((f) => f.result.ready === false || f.result.settleTimedOut))
+    throw new Error('页面或评论框架尚未加载完整，无法确认链接是否存在');
+  if (!links.length && frames.some((f) => f.result.unavailable)) throw new Error('页面有登录、验证码或访问限制，无法确认链接是否存在');
   if (!links.length && missingFrame) throw new Error('部分评论框架尚未加载或无法读取，请人工展开后重查');
   return { status: links.length ? 'visible' : 'hidden', relType: relType(links.map((a) => a.rel)),
     pageIndexable: top.result.pageIndexable, links: links.slice(0, 50) };
@@ -36,10 +39,36 @@ export function ownsCheckTab(worker,tab,sessionToken) {
 }
 export class BacklinkChecks {
   constructor(notify) { this.notify = notify; this.queue = new Map(); this.running = false; this.disposed = false; }
-  async due() {
-    if (this.disposed) return;
-    const rows = await idbGetAll('published');
-    for (const r of rows) if (r.backlinkCheck?.nextCheckAt && r.backlinkCheck.nextCheckAt <= Date.now()) this.enqueue(r.url, r.targetUrl, !r.backlinkCheck.manualRequested);
+  due() {
+    if (this.disposed) return Promise.resolve();
+    if (this.scanning) return this.scanTask;
+    this.scanTask = this.scanDue();
+    return this.scanTask;
+  }
+  async scanDue() {
+    this.scanning = true;
+    getState().backlinkScheduler = { startedAt: Date.now(), finishedAt: 0, error: '' };
+    try {
+      await save('backlinkScheduler');
+      const rows = await idbGetAll('published');
+      for (let r of rows) {
+        if (this.disposed) break;
+        if (r.backlinkCheck && r.backlinkCheck.scheduleVersion !== 2) {
+          r = await idbUpdate('published', [r.url, r.targetUrl], (row) => row?.backlinkCheck ? { ...row, backlinkCheck: {
+            ...row.backlinkCheck, ...nextBacklinkCheck(row.backlinkCheck, row.backlinkCheck.checkedAt || row.backlinkCheck.publishedAt),
+            ...(row.backlinkCheck.manualRequested ? { nextCheckAt: Date.now() } : {}),
+            everVisible: !!row.backlinkCheck.everVisible || row.backlinkCheck.status === 'visible' } } : row);
+        }
+        if (r?.backlinkCheck?.nextCheckAt && r.backlinkCheck.nextCheckAt <= Date.now()) this.enqueue(r.url, r.targetUrl, !r.backlinkCheck.manualRequested);
+      }
+      getState().backlinkScheduler.finishedAt = Date.now();
+    } catch (e) {
+      getState().backlinkScheduler.error = e.message;
+      throw e;
+    } finally {
+      this.scanning = false;
+      if (!this.disposed) await save('backlinkScheduler');
+    }
   }
   enqueue(url, targetUrl, automatic = false) {
     if (this.disposed) return;
@@ -59,7 +88,9 @@ export class BacklinkChecks {
       while (this.queue.size && !this.disposed) {
         const [key, job] = this.queue.entries().next().value;
         // 执行期间保留 key，连点重查合并，不创建重复记录。
+        this.currentJob = job;
         try { this.currentTask = this.check(job); await this.currentTask; } catch { /* check 内保存错误，下一次到期重试 */ }
+        this.currentJob = null;
         this.queue.delete(key);
       }
     } finally { this.running = false; }
@@ -83,9 +114,7 @@ export class BacklinkChecks {
       if (this.disposed) return;
       await idbUpdate('published', key, (row) => {
         if (!row?.backlinkCheck) return row;
-        const previous = row.backlinkCheck, check = { ...previous, ...evidence };
-        const schedule = nextBacklinkCheck(check, now, automatic);
-        return { ...row, backlinkCheck: { ...check, ...schedule, checkedAt: now, error: '', lastAttemptAt: now, manualRequested: false } };
+        return { ...row, backlinkCheck: applyBacklinkEvidence(row.backlinkCheck, evidence, now, automatic) };
       });
     } catch (e) {
       if (!this.disposed) await idbUpdate('published', key, (row) => row?.backlinkCheck ? { ...row, backlinkCheck: { ...row.backlinkCheck,
@@ -98,6 +127,7 @@ export class BacklinkChecks {
   }
   async shutdown() {
     this.disposed = true; this.queue.clear();
+    await this.scanTask?.catch(()=>{});
     const worker = getState().backlinkWorker;
     if (worker) await this.closeWorker(worker);
     await this.currentTask?.catch(()=>{});

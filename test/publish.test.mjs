@@ -11,6 +11,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { installIdbStub } from './stubs.mjs';
+import {commentPromotionContext} from '../extension/lib/article-context.js';
 
 installIdbStub();
 
@@ -36,12 +37,13 @@ globalThis.chrome = {
 let PublishAssistant, selectPublishCandidates, idbGet, idbGetAll, idbPutAll, getState;
 
 before(async () => {
+  const {LIMITS}=await import('../extension/lib/config.js');LIMITS.publishFormWaitMs=0;
   ({ PublishAssistant, selectPublishCandidates } = await import('../extension/background/publish.js'));
   ({ idbGet, idbGetAll, idbPutAll } = await import('../extension/lib/idb.js'));
   ({ getState } = await import('../extension/lib/storage.js'));
 });
 
-const assistant = () => new PublishAssistant(async () => {});
+const assistant = () => { const a=new PublishAssistant(async()=>{});a.injectAll=async()=>{};return a; };
 
 test('选择资源：即使当前是插件页面也在新标签打开，不覆盖原标签', async () => {
   activeTabUrl = '';
@@ -326,7 +328,7 @@ test('AI 处理中跳过：迟到摘要不会覆盖当前内容，取消的后�
   activeTabUrl = 'https://slow-ai.example/post';
   const st = getState();
   st.assistantTask = { targetUrl: 'https://target.example' };
-  const rt = { resourceUrl: activeTabUrl, tabId: 1, stage: 'awaiting_steps', manual: { title: '原始标题', formValidated: true } };
+  const rt = { resourceUrl: activeTabUrl, tabId: 1, stage: 'awaiting_steps', manual: { title: '原始标题', formValidated: true, articleVerified:true, excerpt:'Verified article content', commentReview: {status:'brand_found'} } };
   st.publishRuntime = rt;
   const a = assistant();
   a.bind = async () => rt;
@@ -380,7 +382,7 @@ test('同 URL 刷新生成新文档时，不复用上一文档的摘要和评论
   a.detectAll = async () => ({ title: '新文章', excerpt: '新正文', forms: [] });
   const rt = await a.bind({ id: 1, url: activeTabUrl }, undefined, 'after-reload');
   assert.equal(rt.pageDocumentId, 'after-reload');
-  assert.equal(rt.manual.summary, undefined);
+  assert.equal(rt.manual.summary, null);
   assert.equal(rt.manual.comment, null);
   assert.equal(rt.manual.title, '新文章');
 });
@@ -389,7 +391,7 @@ test('AI 处理期间网页重定向：丢弃旧内容，不把旧摘要带到�
   activeTabUrl = 'https://redirect.example/post';
   const st = getState();
   st.assistantTask = { targetUrl: 'https://target.example' };
-  const rt = { resourceUrl: activeTabUrl, tabId: 1, pageDocumentId: 'doc-a', manual: { formValidated: true } };
+  const rt = { resourceUrl: activeTabUrl, tabId: 1, pageDocumentId: 'doc-a', manual: { formValidated: true, articleVerified:true, excerpt:'Verified article content', commentReview: {status:'brand_found'} } };
   st.publishRuntime = rt;
   const a = assistant();
   let documentId = 'doc-a', release;
@@ -409,7 +411,7 @@ test('同文档仅 hash 变化不误判为跳转，不丢弃已准备内容', as
   activeTabUrl = 'https://hash.example/post#comment';
   const st = getState();
   st.assistantTask = { targetUrl: 'https://target.example' };
-  const rt = { resourceUrl: 'https://hash.example/post', tabId: 1, pageDocumentId: 'same-document', manual: { formValidated: true } };
+  const rt = { resourceUrl: 'https://hash.example/post', tabId: 1, pageDocumentId: 'same-document', manual: { formValidated: true, articleVerified:true, excerpt:'Verified article content', commentReview: {status:'brand_found'} } };
   st.publishRuntime = rt;
   const a = assistant();
   a.pageState = async () => ({ documentId: 'same-document', url: activeTabUrl });
@@ -430,7 +432,7 @@ test('激活标签查询 URL 短暂滞后时，使用验证过的新文档 URL �
   let boundUrl;
   a.bind = async (tab) => {
     boundUrl = tab.url;
-    return st.publishRuntime = { resourceUrl: actual, pageDocumentId: 'new-document', manual: { formValidated: true } };
+    return st.publishRuntime = { resourceUrl: actual, pageDocumentId: 'new-document', manual: { formValidated: true, articleVerified:true, excerpt:'Verified article content', commentReview: {status:'brand_found'} } };
   };
   a.summarize = async () => ({ title: '新页面', summary: '新正文' });
   const result = await a.onStep('summarize', 1, 'fresh-document', actual, actual, '', 'new-document');
@@ -442,7 +444,7 @@ test('激活标签查询 URL 短暂滞后时，使用验证过的新文档 URL �
 test('AI 期间用户真的切换标签页仍会暂停，不放宽活动标签保护', async () => {
   const url = 'https://real-tab-switch.example/post';
   getState().assistantTask = { targetUrl: 'https://target.example' };
-  const rt = { resourceUrl: url, tabId: 1, manual: { formValidated: true } };
+  const rt = { resourceUrl: url, tabId: 1, manual: { formValidated: true, articleVerified:true, excerpt:'Verified article content', commentReview: {status:'brand_found'} } };
   getState().publishRuntime = rt;
   const a = assistant();
   let selectedTabId = 1, release;
@@ -503,7 +505,7 @@ test('候选已被收起时停止；字段识别后实际校验失败不会放�
   getState().publishRuntime = rt;
   const a = assistant();
   a.bind = async () => rt;
-  a.detectAll = async () => ({ forms: [{ visible: true, candidateId: 0, html: '<form></form>' }] });
+  a.detectAll = async () => ({ articleVerified:true,excerpt:'Verified article content',forms: [{ visible: true, candidateId: 0, html: '<form></form>' }] });
   a.frameCall = async () => ({ ok: false });
   assert.equal((await a.onStep('checkForm', 1, 'collapsed', activeTabUrl)).code, 'form_unavailable');
   getState().settings.openrouterKey = 'test-key';
@@ -533,8 +535,10 @@ test('富文本候选使用规则已定位的可见编辑区，覆盖 AI 选中�
   const rt = { tabId: 1, resourceUrl: activeTabUrl, manual: {} };
   st.publishRuntime = rt;
   const a = assistant();
+  a.reviewComments = async (rt) => { rt.manual.commentReview = {status:'brand_found'}; };
+  a.prepareIdentity = async () => ({name:'固定身份',email:'reader@example.com'});
   a.bind = async () => rt;
-  a.detectAll = async () => ({ forms: [{ visible: true, candidateId: 0,
+  a.detectAll = async () => ({ articleVerified:true,excerpt:'Verified article content',forms: [{ visible: true, candidateId: 0,
     kind: 'blog_comment', commentSelector: '.fr-element', html: '<form>editor</form>' }] });
   let checkedForm;
   a.frameCall = async (_tab, _frame, fn, arg) => {
@@ -570,15 +574,69 @@ test('评论正文外链证据全局保存，不改人工标注和启停状态',
   assert.equal((await idbGet('analysis', ['peer1', url])).annotations.note, '保留备注');
 });
 
+test('独立评论页仅从已打开且文档稳定的关联原文取摘要输入，保留评论页表单',async()=>{
+  const a=assistant(),query=chrome.tabs.query;
+  const originalUrl='https://source.example/2026/12/article.html';
+  const form={visible:true,candidateId:0,frameId:0,documentId:'comment-doc'};
+  a.injectAll=async()=>{};
+  a.frameCall=async()=>({ok:true});
+  a.detectAll=async(id)=>id===1 ? {forms:[form],articleVerified:false,excerpt:'',articleUrl:originalUrl}
+    : {forms:[],title:'原文章',articleVerified:true,excerpt:'真实正文',articleDocumentId:'article-doc'};
+  chrome.tabs.query=async()=>[{id:2,url:originalUrl}];
+  let documentId='article-doc';
+  a.pageState=async()=>({url:originalUrl,documentId});
+  try {
+    let result=await a.preflightForm(1);
+    assert.equal(result.data.excerpt,'真实正文');assert.equal(result.data.title,'原文章');
+    assert.equal(result.candidate,form);assert.equal(result.data.forms[0],form);
+    documentId='changed-document';
+    result=await a.preflightForm(1);
+    assert.equal(result.data.articleVerified,false);assert.equal(result.data.excerpt,'');
+  }finally{chrome.tabs.query=query;}
+});
+
+test('旧会话只有评论区文字时不得生成正文或请求身份',async()=>{
+  const st=getState(),a=assistant();
+  activeTabUrl='https://www.blogger.com/comment/fullpage/post/123/456';
+  st.assistantTask={targetUrl:'https://target.example'};
+  const rt={tabId:1,resourceUrl:activeTabUrl,manual:{formValidated:true,commentReview:{status:'brand_found'},excerpt:'只有评论区文字',summary:'旧评论区摘要'}};
+  st.publishRuntime=rt;a.bind=async()=>rt;
+  let identityRequested=false;
+  a.prepareIdentity=async()=>{identityRequested=true;};
+  const result=await a.onStep('genComment',1,'missing-article',activeTabUrl);
+  assert.equal(result.code,'article_unavailable');assert.equal(identityRequested,false);
+  assert.equal(rt.manual.summary,null);assert.equal(rt.manual.comment,null);
+});
+
+test('缺少原文仍可填写昵称邮箱网址，不向网页写入评论正文',async()=>{
+  const st=getState(),a=assistant(),get=chrome.tabs.get;
+  activeTabUrl='https://manual-comment.example/post';
+  const targetUrl='https://target.example',identity={name:'Brand',email:'brand@example.com',website:targetUrl};
+  st.assistantTask={targetUrl};
+  const rt={tabId:1,resourceUrl:activeTabUrl,manual:{formValidated:true,formKind:'blog_comment',articleVerified:false,
+    commentReview:{status:'brand_found'},form:{comment:'#comment',author:'#author',email:'#email',url:'#url'},comment:null,
+    identity,identityTarget:targetUrl,identityResource:activeTabUrl}};
+  st.publishRuntime=rt;a.bind=async()=>rt;
+  chrome.tabs.get=async()=>({id:1,url:activeTabUrl});
+  let args;
+  a.frameCall=async(_tab,_frame,fn,arg)=>{assert.equal(fn,'fill');args=arg;return {ok:true,filled:{comment:false,author:true,email:true,website:true}};};
+  try {
+    assert.equal((await a.onStep('fill',1,'manual-body',activeTabUrl)).ok,true);
+    assert.equal(args.comment,null);assert.deepEqual(args.identity,identity);
+    assert.equal(rt.stage,'awaiting_review');assert.equal(rt.uiStatus.key,'identityFilledManualComment');
+  }finally{chrome.tabs.get=get;}
+});
+
 test('重新检查评论外链证据变化时清除旧草稿，摘要继续复用', async () => {
   activeTabUrl = 'https://policy.example/article';
   const rt = { tabId: 1, resourceUrl: activeTabUrl, manual: {
+    articleVerified:true,excerpt:'Verified article content',
     comment: '<a href="https://target.example">旧链接</a>', translation: '旧译文', commentPolicy: 'linked', summary: '缓存摘要',
   } };
   getState().publishRuntime = rt;
   const a = assistant();
   a.bind = async () => rt;
-  a.detectAll = async () => ({ forms: [{ visible: true, candidateId: 0 }], commentLinks: { found: false } });
+  a.detectAll = async () => ({ articleVerified:true,excerpt:'Verified article content',forms: [{ visible: true, candidateId: 0 }], commentLinks: { found: false } });
   a.frameCall = async () => ({ ok: true });
   assert.equal((await a.onStep('checkForm', 1, 'policy-change', activeTabUrl)).ok, true);
   assert.equal(rt.manual.comment, null);
@@ -593,29 +651,116 @@ test('评论生成只按正文外链证据决定带链接，有网址栏也不�
   st.settings.openrouterKey = 'test-key';
   st.settings.summaryLang = 'zh';
   st.assistantTask = { targetUrl: 'https://target.example' };
+  const {idbPut} = await import('../extension/lib/idb.js');
+  const {localDay} = await import('../extension/lib/daily-plan.js');
+  await idbPut('projects',{id:'https://target.example',targetUrl:'https://target.example'});
+  await idbPut('dailyPlans',{projectId:'https://target.example',date:localDay(),targets:[{targetUrl:'https://target.example',count:10,anchors:['My Brand']}]});
   const { LIMITS } = await import('../extension/lib/config.js');
   const delay = LIMITS.aiDelayMs, originalFetch = globalThis.fetch;
   LIMITS.aiDelayMs = 0;
   try {
-    for (const found of [true, false]) {
+    for (const [found,includeBodyLink,promotionAllowed] of [[true,true,true],[false,true,true],[true,false,true],[true,true,false],[true,undefined,true]]) {
       const rt = { tabId: 1, resourceUrl: activeTabUrl, manual: {
-        formValidated: true, formKind: 'blog_comment', form: { linkMethod: 'website_field' },
-        sumTitle: '缓存标题', summary: '缓存摘要', artLang: '中文', commentLinks: { found },
+        formValidated: true, articleVerified:true, excerpt:'Verified article content', commentReview: {status:'brand_found'}, formKind: 'blog_comment', form: { linkMethod: 'website_field' },
+        sumTitle: '缓存标题', summary: '缓存摘要', artLang: '中文', promotionContext:commentPromotionContext({targetUrl:'https://target.example'}), commentLinks: { found }, includeBodyLink, promotionAllowed,
       } };
       st.publishRuntime = rt;
       const a = assistant();
       a.bind = async () => rt;
+      let identityCalls = 0;
       globalThis.fetch = async (_url, init) => {
         const prompt = JSON.parse(init.body).messages[0].content;
+        if (prompt.includes('读者身份')) identityCalls++;
         const content = prompt.includes('读者身份') ? '{"name":"Reader","email":"reader@example.com"}'
-          : found ? '这里的例子让我想到 {{LINK:相关工具}}。' : '例子解释了这个取舍。';
+          : found && promotionAllowed ? '这里的例子让我想到 {{LINK:相关工具}}。' : '例子解释了这个取舍。';
         return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
       };
       assert.equal((await a.onStep('genComment', 1, `generate-${found}`, activeTabUrl)).ok, true);
-      assert.equal(rt.manual.comment.includes('<a href='), found);
-      assert.equal(rt.manual.comment.includes('https://target.example'), found);
+      assert.equal(rt.manual.identity.name,'My Brand');
+      assert.equal(rt.manual.identityTarget,'https://target.example');
+      assert.equal(rt.manual.comment.includes('<a href='), found && includeBodyLink === true && promotionAllowed);
+      assert.equal(rt.manual.comment.includes('https://target.example'), found && includeBodyLink === true && promotionAllowed);
+      const firstIdentity = {...rt.manual.identity};
+      rt.manual.comment = null;
+      rt.manual.translation = '';
+      assert.equal((await a.onStep('genComment',1,`regenerate-${found}`,activeTabUrl)).ok,true);
+      assert.deepEqual(rt.manual.identity,firstIdentity);
+      assert.equal(identityCalls,1,'重写正文只复用身份，不重复请求邮箱或随机选名');
     }
   } finally { LIMITS.aiDelayMs = delay; globalThis.fetch = originalFetch; }
+});
+
+test('品牌人工确认后直接恢复身份、摘要、正文和填表，不重新扫描或再次暂停',async()=>{
+  const {resumePublishSteps}=await import('../extension/lib/workflow.js');
+  const {idbPut}=await import('../extension/lib/idb.js');
+  const {localDay}=await import('../extension/lib/daily-plan.js');
+  const {LIMITS}=await import('../extension/lib/config.js');
+  const st=getState(),a=assistant(),get=chrome.tabs.get,fetch=globalThis.fetch,delay=LIMITS.aiDelayMs;
+  activeTabUrl='https://resume-review.example/post';
+  const home='https://resume-brand.example';st.assistantTask={projectId:home,targetUrl:home};
+  st.settings.openrouterKey='test-key';st.settings.summaryLang='zh';LIMITS.aiDelayMs=0;
+  await idbPut('projects',{id:home,targetUrl:home});
+  await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[{targetUrl:home,count:10,anchors:['Brand']}]});
+  const rt={tabId:1,resourceUrl:activeTabUrl,manual:{formValidated:true,formKind:'blog_comment',articleVerified:true,
+    excerpt:'真实文章正文',title:'原文',form:{comment:'#comment'},candidateId:0,
+    commentReview:{status:'insufficient',accepted:true,fingerprint:'already-confirmed'}}};
+  st.publishRuntime=rt;a.bind=async()=>rt;
+  let scans=0,identities=0,filled=false;
+  a.detectAll=async()=>{scans++;throw new Error('不应重新扫描');};
+  a.summarize=async()=>({title:'原文',summary:'真实摘要',language:'中文',promotionAllowed:false});
+  a.frameCall=async(_tab,_frame,fn)=>{if(fn==='fill')filled=true;return {ok:true,filled:{comment:true,author:true,email:true,website:true}};};
+  chrome.tabs.get=async()=>({id:1,url:activeTabUrl});
+  globalThis.fetch=async(_url,init)=>{
+    const identity=JSON.parse(init.body).messages[0].content.includes('读者身份');if(identity)identities++;
+    return {ok:true,json:async()=>({choices:[{message:{content:identity ? '{"name":"Brand","email":"brand@example.com"}' : '文章的具体建议值得讨论。'}}]})};
+  };
+  try{
+    for(const step of resumePublishSteps(rt.manual))assert.equal((await a.onStep(step,1,'resume-confirmed',activeTabUrl)).ok,true,step);
+    assert.equal(scans,0);assert.equal(identities,1);assert.equal(filled,true);
+    assert.equal(rt.stage,'awaiting_review');assert.equal(rt.manual.commentReview.accepted,true);
+    assert.equal(rt.manual.comment,'文章的具体建议值得讨论。');
+  }finally{chrome.tabs.get=get;globalThis.fetch=fetch;LIMITS.aiDelayMs=delay;}
+});
+
+test('无品牌证据在身份准备前暂停，重复检测保留确认，文档变化重新确认', async () => {
+  const st = getState(), a = assistant();
+  st.assistantTask = {targetUrl:'https://brand-review.example'};
+  const rt = {resourceUrl:'https://review-resource.example/post',manual:{formKind:'blog_comment',documentId:'doc-one'}};
+  st.publishRuntime = rt;
+  let identityCalls = 0;
+  a.identityName = async () => { identityCalls++;return '品牌'; };
+  await a.reviewComments(rt,a.taskConfig(),[]);
+  assert.equal(rt.manual.commentReview.status,'insufficient');
+  await assert.rejects(a.prepareIdentity(rt,a.taskConfig()),{code:'comment_review_required'});
+  assert.equal(identityCalls,0);
+  rt.manual.commentReview.accepted = true;
+  await a.reviewComments(rt,a.taskConfig(),[]);
+  assert.equal(rt.manual.commentReview.accepted,true);
+  rt.manual.documentId = 'doc-two';
+  await a.reviewComments(rt,a.taskConfig(),[]);
+  assert.equal(rt.manual.commentReview.accepted,undefined);
+  await assert.rejects(a.prepareIdentity(rt,a.taskConfig()),{code:'comment_review_required'});
+});
+
+test('身份按资源和目标复用，资料页使用设置邮箱，切换资源或目标重新选名', async () => {
+  const st = getState(), a = assistant();
+  st.assistantTask = {targetUrl:'https://identity.example'};
+  st.settings.identity.email = 'configured@example.com';
+  const cfg = a.taskConfig(), rt = {resourceUrl:'https://resource.example/one',manual:{formKind:'profile'}};
+  st.publishRuntime = rt;
+  let names = 0;
+  a.identityName = async () => `名字${++names}`;
+  const first = await a.prepareIdentity(rt,cfg);
+  assert.equal(first.email,'configured@example.com');
+  rt.manual.comment = null;
+  rt.manual.includeBodyLink = true;
+  assert.deepEqual(await a.prepareIdentity(rt,cfg),first);
+  assert.equal(names,1);
+  rt.resourceUrl = 'https://resource.example/two';
+  assert.equal((await a.prepareIdentity(rt,cfg)).name,'名字2');
+  st.assistantTask.targetUrl = 'https://identity.example/inner';
+  assert.equal((await a.prepareIdentity(rt,a.taskConfig())).name,'名字3');
+  assert.equal(rt.manual.identity.website,'https://identity.example/inner');
 });
 
 test('网页检测需登录时同步所有来源，不覆盖人工备注或启停状态', async () => {
@@ -670,4 +815,22 @@ test('失败、跳过不自动验证；后续成功不清除资源已有审核�
   const row = await idbGet('analysis', ['a', url]);
   assert.equal(row.annotations.verification, 'verified');
   assert.equal(row.annotations.moderation, 'yes');
+});
+
+
+test('发布昵称优先当前页词组，空白内页继承首页；两处均无配置时提示设置',async()=>{
+  const {idbPut}=await import('../extension/lib/idb.js');
+  const {localDay}=await import('../extension/lib/daily-plan.js');
+  const home='https://identity-brand.example',inner=home+'/solver';
+  await idbPut('projects',{id:home,targetUrl:home});
+  await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[{targetUrl:home,count:10,anchors:['Home Brand']},{targetUrl:inner,count:10,anchors:['Solver Brand']}]});
+  const a=assistant();
+  assert.equal(await a.identityName({projectId:home,targetUrl:home}),'Home Brand');
+  assert.equal(await a.identityName({projectId:home,targetUrl:inner}),'Solver Brand');
+  await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[{targetUrl:home,count:10,anchors:['Home Brand']},{targetUrl:inner,count:10,anchors:[]}]});
+  assert.equal(await a.identityName({projectId:home,targetUrl:inner}),'Home Brand');
+  await assert.rejects(a.identityName({projectId:home,targetUrl:home+'/missing'}),/添加锚文本/);
+  await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[{targetUrl:home,count:10},{targetUrl:inner,count:10}]});
+  await assert.rejects(a.identityName({projectId:home,targetUrl:inner}),/添加锚文本/);
+  await assert.rejects(a.identityName({projectId:home,targetUrl:home}),/添加锚文本/);
 });

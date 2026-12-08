@@ -37,6 +37,13 @@ export const DEFAULT_SETTINGS = {
 };
 
 export const LIMITS = {
+  dailyPlanDefaultCount: 10,
+  dailyPlanMaxCount: 100,
+  dailyAnchorMaxLength: 200,
+  backlinkAlarmMinutes: 5,
+  scheduledTasksRefreshMs: 10000,
+  backlinkFirstMs: 24 * 60 * 60 * 1000,
+  backlinkHistoryLimit: 20,
   submissionTimeoutMs: 45000,
   submissionPollMs: 1000,
   submissionQuietMs: 3000,
@@ -49,9 +56,11 @@ export const LIMITS = {
   backlinkLogWarning: 2000,
   backlinkRetentionMs: 90 * 24 * 60 * 60 * 1000,
   publishNavigationProbeMs: 350,
-  publishReadyTimeoutMs: 12000,
+  publishReadyTimeoutMs: 60000,
   publishReadyPollMs: 350,
   publishProbeTimeoutMs: 2000,
+  publishFormWaitMs: 60000,
+  publishFormPollMs: 1000,
   maxQueue: 5000,        // 收集队列上限
   maxSnowballDomains: 20, // 单轮自动滚雪球最多处理的域名数（含根域名）
   maxSeedScan: 200,      // 一次「从资源库提取种子」最多扫描的页面数
@@ -60,8 +69,17 @@ export const LIMITS = {
   commentExpandSettleMs: 150, // 已知展开式编辑器聚焦后等待界面更新
   commentLinkBodyLimit: 200, // 单次仅扫描已加载的评论正文
   commentLinkAnchorLimit: 100, // 每个正文最多检查的链接数
+  commentExampleLimit: 20, // 只读取已加载评论，优先较早样例
+  commentExampleDisplayLimit: 6,
+  commentExampleTextLimit: 300,
+  commentExampleLinkLimit: 3,
+  commentReviewMinSamples: 3, // 少于此数量只能判断证据不足
+  commentReviewAgeDays: 7,
   formHtmlChunk: 15000,  // 送 AI 识别的表单 HTML 截断长度
   articleTextChunk: 3000,// 送 AI 的正文截断长度
+  articleExcerptLimit: 5000,
+  articleMinTextLength: 80,
+  dailyPlanAutosaveMs: 500,
   discoverHtmlChunk: 20000,
   pageSettleMs: 1200,    // 注入前等待页面渲染时间
   submitProbeDelayMs: 3000, // Submit 后的结果探测等待（评论区异步上屏 / 提示文案渲染）
@@ -111,6 +129,10 @@ export const ANALYZE_SELECTORS = {
   loginRequiredText: ['p.must-log-in', '.login-required', '#login-required'],
   commentList: ['.comment-list', '#comments ol', 'ol.comment-list', '.comments-list'],
   commentAuthorLink: ['.comment-author a', '.fn a', '.comment-meta a'],
+  commentItem: ['li.comment', 'article.comment', '[id^="comment-"]', '.idc-c', '.post'],
+  commentName: ['.comment-author .fn', '.comment-author', '.fn', '.idc-c-h .idc-i', '.author .name'],
+  commentDate: ['time[datetime]', '[itemprop="datePublished"]', '.comment-metadata time', '.comment-date'],
+  commentReviewExclude: ['.bypostauthor', '.comment-author-admin', 'form', '[contenteditable]'],
   captcha: ['.g-recaptcha', 'iframe[src*="recaptcha"]', '#captcha', '.h-captcha'],
 };
 
@@ -119,6 +141,16 @@ export const ANALYZE_SELECTORS = {
  * 实际发布时优先使用 AI 表单识别的结果，这里只做兜底。
  */
 export const PUBLISH_SELECTORS = {
+  articleBody: ['[itemprop="articleBody"]', '#diary .diary .text', '.diary .text', '.entry-content', '.post-content', '.post-body', 'article'],
+  articleFallback: ['main', '#main', '#content', '#contents', '[role="main"]', 'body'],
+  articleExclude: ['script', 'style', 'noscript', 'nav', 'header', 'footer', 'aside', '[role="navigation"]', 'form', '[contenteditable]', '#menu', '#nav', '#navigation', '#information', '#header', '#footer', '#utility', '#utilities', '#sidebar', '.menu', '.navigation', '.widget', '#trackback', '.trackback', '#comment', '#comments', '.comments', '.comment', '.comment-thread', '[itemprop="comment"]', '#comment-holder', '.comment-list', '.comment-content', '.comment-text', '.comment-body', '[id^="comment-"]', '#disqus_thread', '#idc-container', '.sidebar', '.post-footer', '[hidden]', '[aria-hidden="true"]'],
+  originalArticleLink: ['.post-title a[href]', 'h3 a[href]', 'a[rel="bookmark"]'],
+  commentItem: ['#comment > .comment', ...ANALYZE_SELECTORS.commentItem],
+  commentName: ANALYZE_SELECTORS.commentName,
+  commentDate: [...ANALYZE_SELECTORS.commentDate, '#comment > .comment > .textright', '#comment > .comment > h3'],
+  commentReviewExclude: ANALYZE_SELECTORS.commentReviewExclude,
+  commentNameTextOnly: ['#comment > .comment > h3'],
+  commentAuthorWebsite: ['h3 a.top[href]', '.comment-author a[href]', '.fn a[href]'],
   comment: ['#comment', 'textarea[name="comment"]', 'textarea', '[contenteditable="true"]', '[contenteditable=""]', '[contenteditable="plaintext-only"]'],
   author: ['#author', 'input[name="author"]'],
   email: ['#email', 'input[name="email"]'],
@@ -127,10 +159,11 @@ export const PUBLISH_SELECTORS = {
   commentExpandOnFocus: ['textarea[aria-label="Enter Comment"]'],
   submitAction: ['a[onclick]', 'a[href^="javascript:"]', '[role="button"]'],
   commentScope: ['#IDCommentsNewThread', '#IDCommentReplyDiv'],
-  commentBody: ['.comment-content', '.comment-text', '.comment-body', '#idc-container .idc-c-t', '#disqus_thread .post-message', '.comments .comment-block .comment-content'],
+  commentBody: ['#comment > .comment > .text', '.comment-content', '.comment-text', '.comment-body', '#idc-container .idc-c-t', '#disqus_thread .post-message', '.comments .comment-block .comment-content'],
   commentLinkExclude: ['.comment-author', '[rel~="author"]', '.fn', '[role="button"]', '.comment-meta', '.comment-metadata', '.reply', '.comment-reply-link', '.comment-edit-link', '.avatar', '.comment-footer', '.comment-actions', '.idc-c-h', '.idc-c-f', '.idc-c-b', '.idc-postnav', 'form', '[contenteditable]'],
   saveInfo: ['#wp-comment-cookies-consent', 'input[name="wp-comment-cookies-consent"]'],
   captcha: ['.g-recaptcha', 'iframe[src*="recaptcha"]', '#captcha', '.h-captcha'],
+  captchaResponse: ['textarea[name="g-recaptcha-response"]', 'textarea[name="h-captcha-response"]', 'input[name="cf-turnstile-response"]'],
 };
 
 // 「需要登录才能评论」的提示文案关键词（小写匹配）
@@ -158,6 +191,8 @@ export const SUBMIT_HINTS = {
 
 /** 回查仅读取已加载 DOM；这些选择器不参与填写或提交。 */
 export const BACKLINK_SELECTORS = {
+  unavailable: 'input[type="password"], #challenge-running, #challenge-form, #cf-challenge-running, .g-recaptcha, .h-captcha, iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"]',
+  unavailableHints: ['verify you are human', 'checking your browser', 'access denied', '403 forbidden', 'service unavailable', 'verify that you are human', '请完成安全验证', '访问被拒绝'],
   exclude: 'form, [contenteditable], [role="textbox"], template',
   messages: '[role="alert"], .notice, .message, .error, .warning, [class*="error"], [class*="notice"], [class*="message"], [id*="error"], [id*="message"], .comment-awaiting-moderation',
   commentFrames: '#comments iframe, #disqus_thread iframe, iframe[src*="disqus"], iframe[src*="intensedebate"], iframe[src*="comment"], iframe[src*="facebook.com/plugins/comments"]',
