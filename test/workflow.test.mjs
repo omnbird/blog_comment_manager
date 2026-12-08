@@ -40,9 +40,11 @@ test('任何指定 AI 步骤之前都先检查并识别表单，纯规则检查�
 });
 
 
-test('正文链接需证据且用户未关闭；资料页与无证据页面不能开启',async()=>{
+test('正文链接默认关闭，需证据及手动开启，不相关主题禁止正文链接',async()=>{
   const {bodyLinkEnabled}=await import('../extension/lib/workflow.js');
-  assert.equal(bodyLinkEnabled({commentLinks:{found:true}}),true);
+  assert.equal(bodyLinkEnabled({commentLinks:{found:true}}),false);
+  assert.equal(bodyLinkEnabled({commentLinks:{found:true},includeBodyLink:true}),true);
+  assert.equal(bodyLinkEnabled({commentLinks:{found:true},includeBodyLink:true,promotionAllowed:false}),false);
   assert.equal(bodyLinkEnabled({commentLinks:{found:true},includeBodyLink:false}),false);
   assert.equal(bodyLinkEnabled({commentLinks:{found:false},includeBodyLink:true}),false);
   assert.equal(bodyLinkEnabled({formKind:'profile',commentLinks:{found:true}}),false);

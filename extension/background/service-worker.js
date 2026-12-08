@@ -1,4 +1,3 @@
-import { bodyLinkEnabled } from '../lib/workflow.js';
 /**
  * MV3 Service Worker：消息路由 + 状态快照广播 + 保活与断点续跑。
  */
@@ -12,7 +11,7 @@ import { LIMITS } from '../lib/config.js';
 import { BacklinkChecks } from './backlink-checks.js';
 import { Submissions } from './submissions.js';
 import { projectId, projectEditTarget, projectProgress, projectResourceResults, belongsToProject } from '../lib/projects.js';
-import { localDay, normalizeDailyTargets, defaultDailyPlan, dailyProgress, loadDailyProgress } from '../lib/daily-plan.js';
+import { localDay, normalizeDailyTargets, resolveDailyPlan, dailyProgress, loadDailyProgress } from '../lib/daily-plan.js';
 import { CollectController } from './collect.js';
 import { PublishAssistant } from './publish.js';
 import { testKey } from '../lib/openrouter.js';
@@ -120,7 +119,7 @@ async function snapshot() {
   const resources = [...byUrl.values()];
   const checkRecords = published.filter((r) => r.backlinkCheck && belongsToProject(r, ownerId));
   const progress = projectProgress(projects, published, analysis, skips).map((p) => ({ ...p,
-    dailyPlan: dailyProgress(p, plans.find((row) => row.projectId === p.id && row.date === localDay()) || defaultDailyPlan(p), published) }));
+    dailyPlan: dailyProgress(p, resolveDailyPlan(p, plans), published) }));
   return {
     dailyPlan: progress.find((p) => p.id === ownerId)?.dailyPlan || null,
     publishBatch: st.publishBatch,
@@ -175,7 +174,8 @@ async function snapshot() {
               formDetected: !!m.form, formKind: m.formKind || '',
               commentPolicy: m.commentPolicy || '',
               bodyLinkAvailable: m.formKind !== 'profile' && m.commentLinks?.found === true,
-              includeBodyLink: bodyLinkEnabled(m),
+              includeBodyLink: m.formKind !== 'profile' && m.commentLinks?.found === true && m.includeBodyLink === true,
+              ...(m.commentReview ? {commentReview:m.commentReview} : {}),
               name: id.name || '', email: id.email || '',
             };
           })(),
@@ -412,7 +412,7 @@ async function handleMessage(msg, sender) {
       const date = msg.date || localDay();
       if (!project || !/^\d{4}-\d{2}-\d{2}$/.test(date) || localDay(new Date(`${date}T12:00:00`)) !== date)
         return { ok: false, error: '项目或日期无效' };
-      const plan = await idbGet('dailyPlans', [id, date]) || defaultDailyPlan(project, date);
+      const plan = resolveDailyPlan(project, await idbGetAll('dailyPlans'), date);
       return { ok: true, plan: { ...plan, targets: normalizeDailyTargets(plan.targets, project.targetUrl) },
         progress: dailyProgress(project, plan, await idbGetAll('published')) };
     }
@@ -850,6 +850,27 @@ async function handleMessage(msg, sender) {
       if (!tab || tab.id !== msg.expectedTabId) return { ok: false, error: '当前标签页已切换' };
       const page = await publish.pageState(tab.id);
       return { ok: true, ...page, ready: isPublishPageReady(page, msg) };
+    }
+
+    case 'pub:acceptCommentReview': {
+      const rt = getState().publishRuntime;
+      const matches = () => getState().publishRuntime === rt && rt?.tabId === msg.expectedTabId
+        && rt.resourceUrl === msg.resourceUrl && projectId(msg.targetUrl) === projectId(taskTargetUrl())
+        && rt.manual?.commentReview?.fingerprint === msg.fingerprint && !!msg.fingerprint;
+      if (!matches()) return {ok:false,error:'项目、页面或评论证据已改变，请重新检查'};
+      if ((await idbGetAll('publishAttempts')).some((a) => a.state === 'submitting')) return {ok:false,error:'当前正在提交，不能修改确认'};
+      const page = await publish.pageState(rt.tabId);
+      if (!matches() || page.pendingUrl || !page.documentId || page.documentId !== msg.expectedDocumentId
+        || page.url?.split('#')[0] !== rt.resourceUrl.split('#')[0])
+        return {ok:false,error:'网页已刷新或跳转，请重新检查'};
+      await submissions.stop('已有评论检查已确认，请重新准备');
+      await publish.cancelOperation();
+      if (!matches() || (await idbGetAll('publishAttempts')).some((a) => a.state === 'submitting'))
+        return {ok:false,error:'页面或提交状态已改变'};
+      rt.manual = {...rt.manual,commentReview:{...rt.manual.commentReview,accepted:true},comment:null,translation:'',anchorText:''};
+      rt.stage = 'awaiting_steps';
+      await save('publishRuntime'); await broadcast();
+      return {ok:true,snapshot:await snapshot()};
     }
 
     case 'pub:setBodyLink': {

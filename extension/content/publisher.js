@@ -124,6 +124,46 @@
     return { found: false };
   }
 
+  /** 有限读取公开评论样例，不翻页、不展开、不操作评论入口。 */
+  function commentExamples(selectors, pageUrl, limits) {
+    const seen = new Set(), samples = [];
+    const excluded = (selectors.commentReviewExclude || []).join(',');
+    for (const body of qa((selectors.commentBody || []).join(',')).slice(0, limits.commentLinkBodyLimit)) {
+      if (!visible(body) || (excluded && body.closest(excluded))) continue;
+      const itemSelector = (selectors.commentItem || []).join(',');
+      const item = body.closest(itemSelector);
+      if (!item || seen.has(item)) continue;
+      seen.add(item);
+      const localField = (list) => qa((list || []).join(','),item).find((el) => el.closest(itemSelector) === item);
+      const name = localField(selectors.commentName);
+      const date = localField(selectors.commentDate);
+      const authorLink = name && (name.matches('a[href]') ? name : q('a[href]', name));
+      const safeUrl = (value) => {
+        try { const u = new URL(value, location.href); return /^https?:$/.test(u.protocol) && !u.username && !u.password ? u.href : ''; } catch { return ''; }
+      };
+      const links = [];
+      for (const a of qa('a[href]', body).slice(0, limits.commentLinkAnchorLimit)) {
+        if (!visible(a) || a.closest(itemSelector) !== item || a.closest((selectors.commentLinkExclude || []).join(',')) || qa('img,svg',a).length) continue;
+        const href = safeUrl(a.getAttribute('href') || '');
+        if (!href || domainOf(href) === domainOf(pageUrl || location.href)
+          || domainOf(href).endsWith('.' + domainOf(pageUrl || location.href))
+          || domainOf(pageUrl || location.href).endsWith('.' + domainOf(href))) continue;
+        const text = (a.textContent || '').trim().slice(0, limits.commentExampleTextLimit);
+        if (text) links.push({text,url:href});
+        if (links.length >= limits.commentExampleLinkLimit) break;
+      }
+      const dateRaw = date?.getAttribute('datetime') || date?.getAttribute('content') || '';
+      // 仅解析明确的 ISO 日期，页面“7 days ago”等文字只展示，不推算日期。
+      const parsed = /^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(dateRaw) ? Date.parse(dateRaw) : NaN;
+      samples.push({name:(name?.textContent || '').trim().slice(0,limits.commentExampleTextLimit), authorUrl:authorLink ? safeUrl(authorLink.getAttribute('href') || '') : '',
+        dateText:(date?.textContent || dateRaw).trim().slice(0,limits.commentExampleTextLimit), publishedAt:Number.isFinite(parsed) ? parsed : null,
+        text:(body.textContent || '').trim().slice(0,limits.commentExampleTextLimit), links});
+    }
+    const cutoff = Date.now() - limits.commentReviewAgeDays * 86400000;
+    return samples.sort((a,b) => Number(b.publishedAt != null && b.publishedAt <= cutoff) - Number(a.publishedAt != null && a.publishedAt <= cutoff))
+      .slice(0,limits.commentExampleLimit);
+  }
+
   // ---------- detect：采集表单候选与页面信息 ----------
 
   async function detect(cfg) {
@@ -179,7 +219,7 @@
       }
       forms.sort((a, b) => (b.visible ? 1 : 0) - (a.visible ? 1 : 0));
 
-      return { ok: true, url: location.href, title, excerpt, forms: forms.slice(0, 3), hasCaptcha, loginRequired, commentLinks: commentLinkEvidence(selectors, cfg?.pageUrl, cfg?.limits || {}) };
+      return { ok: true, url: location.href, title, excerpt, forms: forms.slice(0, 3), hasCaptcha, loginRequired, commentLinks: commentLinkEvidence(selectors, cfg?.pageUrl, cfg?.limits || {}), commentExamples: commentExamples(selectors,cfg?.pageUrl,cfg?.limits || {}) };
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
     }

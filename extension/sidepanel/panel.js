@@ -17,6 +17,7 @@ let snapshot = null, view = 'projects', queue = [], library = [], session = null
 let transitionBusy = false, editingProjectId = '', projectSaving = false;
 let scheduledData = null, scheduledLoading = false, scheduledLimit = 60;
 let dailyEditor = null, dailyRequest = 0, dailySaving = false, checkLimit = 60;
+let dailyReturnView = 'workspace';
 let libraryLimit = 60, historyLimit = 60, activeTab = null, currentLanguage = '';
 let projectSwitch = 0, queueRequest = 0, annotationUrl = '', annotationsSaving = false;
 let localBatchId = '', batchStarting = false;
@@ -135,8 +136,30 @@ function render() {
 function renderProjects() {
   $('#project-list').innerHTML = snapshot.projects?.length ? snapshot.projects.map((p) => {
     const total = p.dailyPlan.total, done = p.dailyPlan.done;
-    return `<article class="project-row"><div class="project-top"><div><strong>${esc(p.name)}</strong><p>${esc(p.targetUrl)}</p></div><span class="project-mark">${total ? Math.round(done / total * 100) : 0}%</span></div><progress max="${total || 1}" value="${done}" aria-label="${esc(p.name)}"></progress><div class="project-bottom"><p><span>${t('projectCardDone',{n:p.confirmed})}</span><span>${t('projectCardRemaining',{n:p.remaining})}</span><span>${t('projectCardSkipped',{n:p.skipped})}</span></p><button class="button secondary" data-project="${esc(p.id)}" ${transitionBusy ? 'disabled' : ''}>${t('continuePublishing')}</button></div></article>`;
+    return `<article class="project-row"><div class="project-top"><div><strong>${esc(p.name)}</strong><p>${esc(p.targetUrl)}</p></div><span class="project-mark">${total ? Math.round(done / total * 100) : 0}%</span></div><progress max="${total || 1}" value="${done}" aria-label="${esc(p.name)}"></progress><div class="project-bottom"><p><span>${t('projectCardDone',{n:p.confirmed})}</span><span>${t('projectCardRemaining',{n:p.remaining})}</span><span>${t('projectCardSkipped',{n:p.skipped})}</span></p><div class="project-actions"><button class="button secondary" data-project="${esc(p.id)}" ${transitionBusy ? 'disabled' : ''}>${t('continuePublishing')}</button><button class="button secondary" data-edit-project="${esc(p.id)}" ${transitionBusy ? 'disabled' : ''}>${t('editProject')}</button></div></div></article>`;
   }).join('') : `<div class="empty-state"><h2>${t('projectListEmpty')}</h2><p>${t('projectListEmptyHint')}</p></div>`;
+}
+function renderCommentReview(s, locked) {
+  const review = s?.manual?.commentReview;
+  $('#comment-review').hidden = !review || s.manual.formKind === 'profile';
+  if (!review) return;
+  const ready = review.status === 'brand_found' || review.accepted;
+  const status = review.accepted ? 'commentReviewAccepted' : ({brand_found:'commentReviewFound',not_found:'commentReviewMissing'})[review.status] || 'commentReviewInsufficient';
+  $('#comment-review-status').textContent = t(status,{n:review.samples.length,old:review.oldCount,days:LIMITS.commentReviewAgeDays});
+  const safeLink = (url,label) => {
+    try { const u = new URL(url); if (/^https?:$/.test(u.protocol) && !u.username && !u.password) return `<a href="${esc(u.href)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`; } catch {}
+    return esc(label);
+  };
+  const indexes = [...new Set([...review.authorBrands,...review.bodyBrands,...review.samples.map((_,i)=>i)])].slice(0,LIMITS.commentExampleDisplayLimit);
+  $('#comment-review-examples').innerHTML = indexes.map((i) => {
+    const row = review.samples[i], old = Number.isFinite(row.publishedAt) && row.publishedAt <= Date.now()-LIMITS.commentReviewAgeDays*86400000;
+    const date = Number.isFinite(row.publishedAt) ? new Date(row.publishedAt).toLocaleDateString() : [t('commentReviewUnknownDate'),row.dateText].filter(Boolean).join(' · ');
+    const name = row.name || t('commentReviewUnknownName');
+    return `<article><strong>${row.authorUrl ? safeLink(row.authorUrl,name) : esc(name)}</strong><p>${esc(date)}${old ? ` · ${esc(t('commentReviewOld',{days:LIMITS.commentReviewAgeDays}))}` : ''}</p>${review.authorBrands.includes(i) ? `<p>${t('commentReviewAuthorBrand')}</p>` : ''}${review.bodyBrands.includes(i) ? `<p>${t('commentReviewBodyBrand')}</p>` : ''}<p>${esc(row.text)}</p><p>${row.links.length ? t('commentReviewBodyLinks')+row.links.map((a)=>safeLink(a.url,a.text)).join(' · ') : t('commentReviewNoBodyLinks')}</p></article>`;
+  }).join('') || `<p class="scope-hint">${t('commentReviewNoSamples')}</p>`;
+  $('#comment-review-actions').hidden = ready;
+  $('#comment-review-continue').disabled = !!s.busy || transitionBusy || locked;
+  $('#comment-review-skip').disabled = !!s.busy || transitionBusy || locked;
 }
 function renderWorkspace() {
   const s = session;
@@ -184,6 +207,7 @@ function renderWorkspace() {
   $('#resource-status').classList.toggle('error', !!s.error);
   $('#prepare').textContent = s.manual?.comment ? t('regenerateAndFill') : t('draftAndFill');
   const locked = submitting() || currentAttempt()?.state === 'confirmed';
+  renderCommentReview(s,locked);
   $('#prepare').disabled = s.busy || transitionBusy || locked;
   $('#body-link-option').hidden = !s.manual?.bodyLinkAvailable;
   $('#body-link-enabled').checked = !!s.manual?.includeBodyLink;
@@ -552,11 +576,13 @@ function renderDailyEditor() {
   }).join('');
   renderDailyTotal();
 }
-async function openDailySettings() {
+async function openDailySettings(returnView = 'workspace') {
   try {
     if (!selectedProject()) return;
     await cancelCurrent(); session = null; localBatchId = '';
     await rpc({type:'pub:stopBatch'});
+    dailyReturnView = returnView;
+    $('#daily-back').textContent = t(returnView === 'projects' ? 'backProjects' : 'backToWorkspace');
     navigate('daily'); await loadDailyEditor();
   } catch (e) { toast(e.message, true); }
 }
@@ -572,14 +598,19 @@ async function saveDailyPlan(event) {
 }
 async function saveProject(event) {
   event.preventDefault();if(projectSaving)return;projectSaving=true;$('#save-project').disabled=true;
+  $('#save-project-daily').disabled=true;
+  const openDaily = event.submitter?.id === 'save-project-daily';
+  const wasEditing = !!editingProjectId;
   try {
     await cancelCurrent();session=null;
     const response=await rpc({type:editingProjectId?'updateProject':'saveProject',id:editingProjectId,
       name:$('#project-name').value.trim(),targetUrl:$('#project-url').value.trim(),
       siteIntro:$('#project-intro').value.trim(),mainKeyword:$('#project-keyword').value.trim()});
-    $('#project-dialog').close();navigate('workspace');await loadQueue();
-    if (!queue.length) toast(t('addResourceFirst'));
-  }catch(e){toast(e.message,true);}finally{projectSaving=false;$('#save-project').disabled=false;render();}
+    $('#project-dialog').close();
+    if (openDaily) { await openDailySettings('projects'); }
+    else if (wasEditing) { await showProjectList(); }
+    else { navigate('workspace');await loadQueue();if (!queue.length) toast(t('addResourceFirst')); }
+  }catch(e){toast(e.message,true);}finally{projectSaving=false;$('#save-project').disabled=false;$('#save-project-daily').disabled=false;render();}
 }
 function resultLabel(r) {return t(({submitted:'resultSubmitted',ok:'resultOk',pending:'resultPending',failed:'resultFailed',skipped:'resultSkipped'})[r.status] || 'resultManual');}
 function renderHistory() {
@@ -666,8 +697,8 @@ function bind() {
     } catch(e) { toast(e.message,true);renderWorkspace(); }
   };
 
-  $('#daily-plan-button').onclick = openDailySettings;
-  $('#daily-back').onclick = () => { navigate('workspace'); void loadQueue().catch((e) => toast(e.message,true)); };
+  $('#daily-plan-button').onclick = () => openDailySettings();
+  $('#daily-back').onclick = () => { if (dailyReturnView === 'projects') { void showProjectList(); } else { navigate('workspace'); void loadQueue().catch((e) => toast(e.message,true)); } };
   $('#daily-date').onchange = () => { void loadDailyEditor($('#daily-date').value); };
   $('#daily-plan-form').onsubmit = saveDailyPlan;
   $('#daily-targets').oninput = renderDailyTotal;
@@ -722,10 +753,21 @@ function bind() {
   $('#switch-project').onclick=()=>{void showProjectList();};
   $('#new-project').onclick=()=>openProjectEditor();$('#project-settings').onclick=()=>openProjectEditor(selectedProject());
   $('#project-form').onsubmit=saveProject;
-  $('#project-list').onclick=(e)=>{const b=e.target.closest('[data-project]');if(b)void enterProject(b.dataset.project);};
+  $('#project-list').onclick=(e)=>{const edit=e.target.closest('[data-edit-project]');if(edit){const p=snapshot.projects?.find((row)=>row.id===edit.dataset.editProject);if(p)openProjectEditor(p);return;}const b=e.target.closest('[data-project]');if(b)void enterProject(b.dataset.project);};
   $('#start-project').onclick=()=>nextResource().catch((e)=>toast(e.message,true));
   $('#upcoming').onclick=(e)=>{const b=e.target.closest('[data-queue]');if(b)void chooseQueueResource(b.dataset.queue);};
   $('#prepare').onclick=()=>prepareResource(session);
+  $('#comment-review-continue').onclick=async()=>{
+    const s=session;if(!s || s.busy || transitionBusy || submitting())return;
+    transitionBusy=true;renderWorkspace();
+    try {
+      await rpc({type:'pub:acceptCommentReview',expectedTabId:s.tabId,resourceUrl:s.pageUrl,targetUrl:s.targetUrl,expectedDocumentId:s.documentId,fingerprint:s.manual.commentReview?.fingerprint});
+      if(session!==s)return;
+      localBatchId='';s.error=false;s.lastComment='';setCommentEditor('');
+      transitionBusy=false;await prepareResource(s);
+    }catch(e){toast(e.message,true);}finally{transitionBusy=false;renderWorkspace();}
+  };
+  $('#comment-review-skip').onclick=()=>skipOrInvalidate();
   $('#cancel-prepare').onclick=async()=>{const s=session;try{await cancelCurrent();if(session===s){session={...s,controller:new AbortController(),operationId:crypto.randomUUID(),busy:false,status:t('preparationStopped')};renderWorkspace();}}catch(e){toast(e.message,true);}};
   $('#skip-next').onclick=()=>skipOrInvalidate();$('#invalidate-resource').onclick=()=>skipOrInvalidate(true);$('#save-next').onclick=saveAndNext;
   $('#record-failure').onclick=()=>skipOrInvalidate(false,true);

@@ -67,6 +67,12 @@ export const LIMITS = {
   commentExpandSettleMs: 150, // 已知展开式编辑器聚焦后等待界面更新
   commentLinkBodyLimit: 200, // 单次仅扫描已加载的评论正文
   commentLinkAnchorLimit: 100, // 每个正文最多检查的链接数
+  commentExampleLimit: 20, // 只读取已加载评论，优先较早样例
+  commentExampleDisplayLimit: 6,
+  commentExampleTextLimit: 300,
+  commentExampleLinkLimit: 3,
+  commentReviewMinSamples: 3, // 少于此数量只能判断证据不足
+  commentReviewAgeDays: 7,
   formHtmlChunk: 15000,  // 送 AI 识别的表单 HTML 截断长度
   articleTextChunk: 3000,// 送 AI 的正文截断长度
   discoverHtmlChunk: 20000,
@@ -118,6 +124,10 @@ export const ANALYZE_SELECTORS = {
   loginRequiredText: ['p.must-log-in', '.login-required', '#login-required'],
   commentList: ['.comment-list', '#comments ol', 'ol.comment-list', '.comments-list'],
   commentAuthorLink: ['.comment-author a', '.fn a', '.comment-meta a'],
+  commentItem: ['li.comment', 'article.comment', '[id^="comment-"]', '.idc-c', '.post'],
+  commentName: ['.comment-author .fn', '.comment-author', '.fn', '.idc-c-h .idc-i', '.author .name'],
+  commentDate: ['time[datetime]', '[itemprop="datePublished"]', '.comment-metadata time', '.comment-date'],
+  commentReviewExclude: ['.bypostauthor', '.comment-author-admin', 'form', '[contenteditable]'],
   captcha: ['.g-recaptcha', 'iframe[src*="recaptcha"]', '#captcha', '.h-captcha'],
 };
 

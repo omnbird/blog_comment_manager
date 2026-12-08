@@ -551,7 +551,10 @@ test('每日计划与已提交：多内页归同一项目，人工确认不等�
   r=await sendMsg({type:'dailyPlan:save',projectId:home,date,targets:[{targetUrl:home,count:3}]});
   assert.equal(r.ok,true); assert.equal(r.snapshot.dailyPlan.done,1); assert.equal(r.snapshot.dailyPlan.remaining,2);
   const tomorrow=localDay(Date.now()+86400000);
-  assert.equal((await sendMsg({type:'dailyPlan:get',date:tomorrow})).plan.targets[0].count,10);
+  const nextDay = await sendMsg({type:'dailyPlan:get',date:tomorrow});
+  assert.equal(nextDay.plan.targets[0].count,3);
+  assert.equal(nextDay.progress.done,0);
+  assert.equal(nextDay.progress.remaining,3);
 });
 test('昨天失败后重新加入，今天未开始批次的人工提交按今天计数并排24小时回查', async () => {
   const { idbPut, idbGet } = await import('../extension/lib/idb.js');
@@ -624,6 +627,34 @@ test('定时任务入口读取真实 Chrome alarm 和持久排期，展示全项
   } finally {chrome.alarms.get=get;chrome.alarms.create=create;}
 });
 
+
+test('品牌昵称人工确认绑定当前页面和样例，提交中拒绝，保留身份并清除旧正文',async()=>{
+  const {idbClear,idbPut} = await import('../extension/lib/idb.js');
+  const {PublishAssistant} = await import('../extension/background/publish.js');
+  await idbClear('publishAttempts');
+  const st=getState(),home='https://review-home.example',url='https://review-page.example/post';
+  st.assistantTask={projectId:home,targetUrl:home};
+  const identity={name:'品牌',email:'brand@example.com'};
+  const rt={tabId:35,resourceUrl:url,manual:{commentReview:{status:'insufficient',fingerprint:'evidence-one',samples:[],authorBrands:[],bodyBrands:[],oldCount:0},identity,comment:'旧正文'}};
+  st.publishRuntime=rt;
+  const pageState=PublishAssistant.prototype.pageState;
+  let documentId='doc-one';
+  PublishAssistant.prototype.pageState=async()=>({url,documentId});
+  const message={type:'pub:acceptCommentReview',expectedTabId:35,resourceUrl:url,targetUrl:home,expectedDocumentId:'doc-one',fingerprint:'evidence-one'};
+  try {
+    assert.equal((await sendMsg({...message,fingerprint:'old-evidence'})).ok,false);
+    assert.equal((await sendMsg({...message,expectedTabId:36})).ok,false);
+    documentId='doc-two';assert.equal((await sendMsg(message)).ok,false);
+    documentId='doc-one';
+    await idbPut('publishAttempts',{url,targetUrl:home,state:'submitting'});
+    assert.equal((await sendMsg(message)).ok,false);
+    await idbClear('publishAttempts');
+    const result=await sendMsg(message);
+    assert.equal(result.ok,true);assert.equal(rt.manual.commentReview.accepted,true);
+    assert.equal(result.snapshot.publish.manual.commentReview.accepted,true);
+    assert.deepEqual(rt.manual.identity,identity);assert.equal(rt.manual.comment,null);
+  } finally {PublishAssistant.prototype.pageState=pageState;st.publishRuntime=null;await idbClear('publishAttempts');}
+});
 
 test('正文链接开关要求页面匹配与评论证据，清除旧草稿并阻止修改正在提交的内容',async()=>{
   const {idbClear,idbPut}=await import('../extension/lib/idb.js');

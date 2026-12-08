@@ -35,6 +35,14 @@ export function defaultDailyPlan(project, date = localDay()) {
   return { projectId: project.id, date, targets: [{ targetUrl: project.targetUrl || project.id, count: LIMITS.dailyPlanDefaultCount }] };
 }
 
+/** 当天未设置时沿用此前最近的配置；不读取未来计划，也不复制提交进度。 */
+export function resolveDailyPlan(project, plans, date = localDay()) {
+  const previous = plans.filter((row) => row.projectId === project.id && row.date <= date)
+    .sort((a, b) => b.date.localeCompare(a.date))[0];
+  return previous ? { projectId: project.id, date,
+    targets: normalizeDailyTargets(previous.targets, project.targetUrl || project.id) } : defaultDailyPlan(project, date);
+}
+
 export function dailyProgress(project, plan, published, at = Date.now()) {
   const date = plan.date || localDay(at);
   const today = (published || []).filter((r) => belongsToProject(r, project.id)
@@ -61,7 +69,7 @@ export function dailyProgress(project, plan, published, at = Date.now()) {
 export async function loadDailyProgress(id, at = Date.now()) {
   const project = await idbGet('projects', projectId(id));
   if (!project) return null;
-  const date = localDay(at), plan = await idbGet('dailyPlans', [project.id, date]) || defaultDailyPlan(project, date);
+  const date = localDay(at), plan = resolveDailyPlan(project, await idbGetAll('dailyPlans'), date);
   return dailyProgress(project, plan, await idbGetAll('published'), at);
 }
 

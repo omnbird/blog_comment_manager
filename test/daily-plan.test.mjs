@@ -1,11 +1,29 @@
 /** 每日计划的日期隔离、目标分配与历史计数，不模拟浏览器页面。 */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { localDay, normalizeDailyTargets, defaultDailyPlan, dailyProgress, belongsToProject } from '../extension/lib/daily-plan.js';
+import { localDay, normalizeDailyTargets, defaultDailyPlan, resolveDailyPlan, dailyProgress, belongsToProject } from '../extension/lib/daily-plan.js';
 const home = 'https://mine.example', project = { id: home, targetUrl: home };
 const now = new Date(2026, 11, 7, 12).getTime(), date = localDay(now);
 const plan = (targets) => ({ projectId: home, date, targets });
 const record = (url, targetUrl, submittedAt = now) => ({ url, targetUrl, projectId: home, submittedAt, status: 'submitted' });
+
+test('未配置日期沿用本项目此前最近配置，未来计划不倒灌，每日进度独立', () => {
+  const rows = [
+    { ...plan([{targetUrl:home,count:3,anchors:['品牌']},{targetUrl:home+'/a',count:2,anchors:['内页']}]), date:'2026-12-07' },
+    { ...plan([{targetUrl:home,count:9}]), date:'2026-12-10' },
+    { ...plan([{targetUrl:home,count:99}]), projectId:'https://other.example', date:'2026-12-08' },
+  ];
+  const before = JSON.stringify(rows);
+  const next = resolveDailyPlan(project,rows,'2026-12-08');
+  assert.equal(next.date,'2026-12-08');
+  assert.deepEqual(next.targets,rows[0].targets);
+  assert.equal(dailyProgress(project,next,[record('https://blog.example/1',home)],now).done,0);
+  next.targets[0].anchors.push('新增');
+  assert.equal(JSON.stringify(rows),before);
+  assert.equal(resolveDailyPlan(project,rows,'2026-12-10').targets[0].count,9);
+  assert.equal(resolveDailyPlan(project,rows,'2026-12-06').targets[0].count,10);
+  assert.equal(resolveDailyPlan(project,rows,'2026-12-11').targets[0].count,9);
+});
 
 test('当天首页18条、两个内页各1条，按真实目标分别累计', () => {
   const targets = normalizeDailyTargets([{ targetUrl:home+'/',count:18 },{ targetUrl:home+'/a',count:1 },{ targetUrl:home+'/b',count:1 }],home);

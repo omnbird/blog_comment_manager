@@ -326,7 +326,7 @@ test('AI 处理中跳过：迟到摘要不会覆盖当前内容，取消的后�
   activeTabUrl = 'https://slow-ai.example/post';
   const st = getState();
   st.assistantTask = { targetUrl: 'https://target.example' };
-  const rt = { resourceUrl: activeTabUrl, tabId: 1, stage: 'awaiting_steps', manual: { title: '原始标题', formValidated: true } };
+  const rt = { resourceUrl: activeTabUrl, tabId: 1, stage: 'awaiting_steps', manual: { title: '原始标题', formValidated: true, commentReview: {status:'brand_found'} } };
   st.publishRuntime = rt;
   const a = assistant();
   a.bind = async () => rt;
@@ -389,7 +389,7 @@ test('AI 处理期间网页重定向：丢弃旧内容，不把旧摘要带到�
   activeTabUrl = 'https://redirect.example/post';
   const st = getState();
   st.assistantTask = { targetUrl: 'https://target.example' };
-  const rt = { resourceUrl: activeTabUrl, tabId: 1, pageDocumentId: 'doc-a', manual: { formValidated: true } };
+  const rt = { resourceUrl: activeTabUrl, tabId: 1, pageDocumentId: 'doc-a', manual: { formValidated: true, commentReview: {status:'brand_found'} } };
   st.publishRuntime = rt;
   const a = assistant();
   let documentId = 'doc-a', release;
@@ -409,7 +409,7 @@ test('同文档仅 hash 变化不误判为跳转，不丢弃已准备内容', as
   activeTabUrl = 'https://hash.example/post#comment';
   const st = getState();
   st.assistantTask = { targetUrl: 'https://target.example' };
-  const rt = { resourceUrl: 'https://hash.example/post', tabId: 1, pageDocumentId: 'same-document', manual: { formValidated: true } };
+  const rt = { resourceUrl: 'https://hash.example/post', tabId: 1, pageDocumentId: 'same-document', manual: { formValidated: true, commentReview: {status:'brand_found'} } };
   st.publishRuntime = rt;
   const a = assistant();
   a.pageState = async () => ({ documentId: 'same-document', url: activeTabUrl });
@@ -430,7 +430,7 @@ test('激活标签查询 URL 短暂滞后时，使用验证过的新文档 URL �
   let boundUrl;
   a.bind = async (tab) => {
     boundUrl = tab.url;
-    return st.publishRuntime = { resourceUrl: actual, pageDocumentId: 'new-document', manual: { formValidated: true } };
+    return st.publishRuntime = { resourceUrl: actual, pageDocumentId: 'new-document', manual: { formValidated: true, commentReview: {status:'brand_found'} } };
   };
   a.summarize = async () => ({ title: '新页面', summary: '新正文' });
   const result = await a.onStep('summarize', 1, 'fresh-document', actual, actual, '', 'new-document');
@@ -442,7 +442,7 @@ test('激活标签查询 URL 短暂滞后时，使用验证过的新文档 URL �
 test('AI 期间用户真的切换标签页仍会暂停，不放宽活动标签保护', async () => {
   const url = 'https://real-tab-switch.example/post';
   getState().assistantTask = { targetUrl: 'https://target.example' };
-  const rt = { resourceUrl: url, tabId: 1, manual: { formValidated: true } };
+  const rt = { resourceUrl: url, tabId: 1, manual: { formValidated: true, commentReview: {status:'brand_found'} } };
   getState().publishRuntime = rt;
   const a = assistant();
   let selectedTabId = 1, release;
@@ -533,6 +533,8 @@ test('富文本候选使用规则已定位的可见编辑区，覆盖 AI 选中�
   const rt = { tabId: 1, resourceUrl: activeTabUrl, manual: {} };
   st.publishRuntime = rt;
   const a = assistant();
+  a.reviewComments = async (rt) => { rt.manual.commentReview = {status:'brand_found'}; };
+  a.prepareIdentity = async () => ({name:'固定身份',email:'reader@example.com'});
   a.bind = async () => rt;
   a.detectAll = async () => ({ forms: [{ visible: true, candidateId: 0,
     kind: 'blog_comment', commentSelector: '.fr-element', html: '<form>editor</form>' }] });
@@ -601,27 +603,76 @@ test('评论生成只按正文外链证据决定带链接，有网址栏也不�
   const delay = LIMITS.aiDelayMs, originalFetch = globalThis.fetch;
   LIMITS.aiDelayMs = 0;
   try {
-    for (const [found,includeBodyLink] of [[true,true],[false,true],[true,false]]) {
+    for (const [found,includeBodyLink,promotionAllowed] of [[true,true,true],[false,true,true],[true,false,true],[true,true,false],[true,undefined,true]]) {
       const rt = { tabId: 1, resourceUrl: activeTabUrl, manual: {
-        formValidated: true, formKind: 'blog_comment', form: { linkMethod: 'website_field' },
-        sumTitle: '缓存标题', summary: '缓存摘要', artLang: '中文', commentLinks: { found }, includeBodyLink,
+        formValidated: true, commentReview: {status:'brand_found'}, formKind: 'blog_comment', form: { linkMethod: 'website_field' },
+        sumTitle: '缓存标题', summary: '缓存摘要', artLang: '中文', commentLinks: { found }, includeBodyLink, promotionAllowed,
       } };
       st.publishRuntime = rt;
       const a = assistant();
       a.bind = async () => rt;
+      let identityCalls = 0;
       globalThis.fetch = async (_url, init) => {
         const prompt = JSON.parse(init.body).messages[0].content;
+        if (prompt.includes('读者身份')) identityCalls++;
         const content = prompt.includes('读者身份') ? '{"name":"Reader","email":"reader@example.com"}'
-          : found ? '这里的例子让我想到 {{LINK:相关工具}}。' : '例子解释了这个取舍。';
+          : found && promotionAllowed ? '这里的例子让我想到 {{LINK:相关工具}}。' : '例子解释了这个取舍。';
         return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
       };
       assert.equal((await a.onStep('genComment', 1, `generate-${found}`, activeTabUrl)).ok, true);
       assert.equal(rt.manual.identity.name,'My Brand');
       assert.equal(rt.manual.identityTarget,'https://target.example');
-      assert.equal(rt.manual.comment.includes('<a href='), found && includeBodyLink);
-      assert.equal(rt.manual.comment.includes('https://target.example'), found && includeBodyLink);
+      assert.equal(rt.manual.comment.includes('<a href='), found && includeBodyLink === true && promotionAllowed);
+      assert.equal(rt.manual.comment.includes('https://target.example'), found && includeBodyLink === true && promotionAllowed);
+      const firstIdentity = {...rt.manual.identity};
+      rt.manual.comment = null;
+      rt.manual.translation = '';
+      assert.equal((await a.onStep('genComment',1,`regenerate-${found}`,activeTabUrl)).ok,true);
+      assert.deepEqual(rt.manual.identity,firstIdentity);
+      assert.equal(identityCalls,1,'重写正文只复用身份，不重复请求邮箱或随机选名');
     }
   } finally { LIMITS.aiDelayMs = delay; globalThis.fetch = originalFetch; }
+});
+
+test('无品牌证据在身份准备前暂停，重复检测保留确认，文档变化重新确认', async () => {
+  const st = getState(), a = assistant();
+  st.assistantTask = {targetUrl:'https://brand-review.example'};
+  const rt = {resourceUrl:'https://review-resource.example/post',manual:{formKind:'blog_comment',documentId:'doc-one'}};
+  st.publishRuntime = rt;
+  let identityCalls = 0;
+  a.identityName = async () => { identityCalls++;return '品牌'; };
+  await a.reviewComments(rt,a.taskConfig(),[]);
+  assert.equal(rt.manual.commentReview.status,'insufficient');
+  await assert.rejects(a.prepareIdentity(rt,a.taskConfig()),{code:'comment_review_required'});
+  assert.equal(identityCalls,0);
+  rt.manual.commentReview.accepted = true;
+  await a.reviewComments(rt,a.taskConfig(),[]);
+  assert.equal(rt.manual.commentReview.accepted,true);
+  rt.manual.documentId = 'doc-two';
+  await a.reviewComments(rt,a.taskConfig(),[]);
+  assert.equal(rt.manual.commentReview.accepted,undefined);
+  await assert.rejects(a.prepareIdentity(rt,a.taskConfig()),{code:'comment_review_required'});
+});
+
+test('身份按资源和目标复用，资料页使用设置邮箱，切换资源或目标重新选名', async () => {
+  const st = getState(), a = assistant();
+  st.assistantTask = {targetUrl:'https://identity.example'};
+  st.settings.identity.email = 'configured@example.com';
+  const cfg = a.taskConfig(), rt = {resourceUrl:'https://resource.example/one',manual:{formKind:'profile'}};
+  st.publishRuntime = rt;
+  let names = 0;
+  a.identityName = async () => `名字${++names}`;
+  const first = await a.prepareIdentity(rt,cfg);
+  assert.equal(first.email,'configured@example.com');
+  rt.manual.comment = null;
+  rt.manual.includeBodyLink = true;
+  assert.deepEqual(await a.prepareIdentity(rt,cfg),first);
+  assert.equal(names,1);
+  rt.resourceUrl = 'https://resource.example/two';
+  assert.equal((await a.prepareIdentity(rt,cfg)).name,'名字2');
+  st.assistantTask.targetUrl = 'https://identity.example/inner';
+  assert.equal((await a.prepareIdentity(rt,a.taskConfig())).name,'名字3');
+  assert.equal(rt.manual.identity.website,'https://identity.example/inner');
 });
 
 test('网页检测需登录时同步所有来源，不覆盖人工备注或启停状态', async () => {

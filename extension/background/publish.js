@@ -1,4 +1,5 @@
 import { bodyLinkEnabled } from '../lib/workflow.js';
+import { buildCommentReview, requireCommentReview } from '../lib/comment-review.js';
 /**
  * 发布助手：侧栏显式调度当前资源，按每日计划选目标页面，不运行后台发布循环。
  * 项目身份为 assistantTask.projectId，本条实际推广地址为 targetUrl；旧任务仍兼容。
@@ -15,7 +16,7 @@ import { fmtDateTime, samePageUrl, classifySubmitResult, sleep, waitTabComplete,
 import { projectId, belongsToProject } from '../lib/projects.js';
 import { loadDailyProgress, selectDailyAnchor, validateDailyAnchor, commentAnchor } from '../lib/daily-plan.js';
 import { newBacklinkCheck, pageUrl, manualSubmissionTime } from '../lib/backlink-log.js';
-import { detectForm, generateComment, generateIdentity, summarizeArticle, translateComment } from '../lib/openrouter.js';
+import { detectForm, generateComment, generateIdentity, summarizeArticle, translateComment, assessCommentExamples } from '../lib/openrouter.js';
 
 /** AI 表单识别失败时的兜底选择器（WordPress 默认评论表单） */
 function defaultForm() {
@@ -117,6 +118,48 @@ export class PublishAssistant {
     const name = selectDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl);
     if (!name) throw new Error('请先在每日发布设置中，为当前目标页添加锚文本，作为发布名字备选');
     return name;
+  }
+
+  /** 身份按本条资源和目标保存；重写正文、重检表单及重复填表均复用。 */
+  async prepareIdentity(rt, cfg, signal) {
+    const m = rt.manual || {}, st = getState();
+    requireCommentReview(m);
+    if (m.identityTarget === cfg.targetUrl && m.identityResource === rt.resourceUrl
+      && m.identity?.name) return m.identity;
+    const name = await this.identityName(cfg);
+    let identity = { name, email: st.settings.identity.email };
+    if (m.formKind !== 'profile') {
+      try {
+        identity = await generateIdentity({ title: m.title, text: m.excerpt, name, signal });
+      } catch (e) {
+        if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError');
+        addLog('ai', `邮箱生成失败，使用设置邮箱并保留已选名字：${e.message}`, 'warn', rt.resourceUrl);
+      }
+    }
+    if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError');
+    if (st.publishRuntime !== rt || this.taskConfig().targetUrl !== cfg.targetUrl)
+      throw new Error('项目或页面已改变，请重新准备');
+    identity.website = cfg.targetUrl;
+    rt.manual = { ...rt.manual, identity, identityTarget: cfg.targetUrl, identityResource: rt.resourceUrl };
+    await this.notify(['publishRuntime']);
+    return identity;
+  }
+
+  /** 每次检测核对样例，样例或文档改变时旧确认作废；失败仍交由用户决定。 */
+  async reviewComments(rt, cfg, samples, signal) {
+    if (rt.manual.formKind === 'profile') return;
+    const fingerprint = JSON.stringify([rt.resourceUrl,cfg.targetUrl,rt.manual.documentId,samples]);
+    if (rt.manual.commentReview?.fingerprint === fingerprint) return;
+    let result = {};
+    try { if (samples.length) result = await assessCommentExamples(samples,signal,rt.resourceUrl); }
+    catch (e) {
+      if (signal?.aborted) throw new DOMException('操作已取消','AbortError');
+      addLog('ai',`已有评论品牌检查失败，需人工决定：${e.message}`,'warn',rt.resourceUrl);
+    }
+    if (signal?.aborted) throw new DOMException('操作已取消','AbortError');
+    if (getState().publishRuntime !== rt || this.taskConfig().targetUrl !== cfg.targetUrl) throw new Error('项目或页面已改变');
+    rt.manual = {...rt.manual,commentReview:{...buildCommentReview(samples,result),fingerprint}};
+    await this.notify(['publishRuntime']);
   }
 
   async rememberResource(url, tabId) {
@@ -293,7 +336,7 @@ export class PublishAssistant {
     const cfg = {
       injectImmediately: true,
       func: (c) => window.__BCM_PUB__ && window.__BCM_PUB__.detect(c),
-      args: [{ selectors: PUBLISH_SELECTORS, limits: { commentExpandSettleMs: LIMITS.commentExpandSettleMs, commentLinkBodyLimit: LIMITS.commentLinkBodyLimit, commentLinkAnchorLimit: LIMITS.commentLinkAnchorLimit }, pageUrl: getState().publishRuntime?.resourceUrl || '' }],
+      args: [{ selectors: PUBLISH_SELECTORS, limits: { commentExpandSettleMs: LIMITS.commentExpandSettleMs, commentLinkBodyLimit: LIMITS.commentLinkBodyLimit, commentLinkAnchorLimit: LIMITS.commentLinkAnchorLimit, commentExampleLimit:LIMITS.commentExampleLimit, commentExampleTextLimit:LIMITS.commentExampleTextLimit, commentExampleLinkLimit:LIMITS.commentExampleLinkLimit, commentReviewAgeDays:LIMITS.commentReviewAgeDays }, pageUrl: getState().publishRuntime?.resourceUrl || '' }],
     };
     let results;
     try {
@@ -318,6 +361,8 @@ export class PublishAssistant {
       hasCaptcha: frames.some((r) => r.result.hasCaptcha),
       loginRequired: frames.some((r) => r.result.loginRequired),
       commentLinks: frames.map((r) => r.result.commentLinks).find((e) => e?.found === true) || { found: false },
+      commentExamples: [...new Map(frames.flatMap((r) => r.result.commentExamples || []).map((sample) => [JSON.stringify(sample),sample])).values()]
+        .sort((a,b) => (a.publishedAt ?? Infinity)-(b.publishedAt ?? Infinity)).slice(0,LIMITS.commentExampleLimit),
     };
   }
 
@@ -363,7 +408,7 @@ export class PublishAssistant {
     } catch (e) {
       if (signal?.aborted) throw new DOMException('操作已取消', 'AbortError');
       addLog('ai', `标题与摘要失败，改用原标题与原始摘录：${e.message}`, 'warn', url);
-      return { title: title || '', summary: excerpt || '', language: '' };
+      return { title: title || '', summary: excerpt || '', language: '', promotionAllowed: false };
     }
   }
 
@@ -424,6 +469,7 @@ export class PublishAssistant {
       if (['summarize', 'genComment'].includes(step) && m.formKind === 'profile') {
         throw new Error('资料页无需生成摘要或评论，请直接填写网址');
       }
+      if (['summarize','genComment','fill'].includes(step)) requireCommentReview(m);
       if (step === 'checkForm') {
         rt.manual = { ...m, form: null, formValidated: false };
         await begin('asstCheckingForm');
@@ -442,7 +488,7 @@ export class PublishAssistant {
         await begin('asstSummarizing');
         const art = await abortable(this.summarize(url, m.title, m.excerpt, signal), signal);
         check();
-        rt.manual = { ...m, sumTitle: art.title, summary: art.summary, artLang: art.language };
+        rt.manual = { ...m, sumTitle: art.title, summary: art.summary, artLang: art.language, promotionAllowed: art.promotionAllowed === true };
         rt.uiStatus = { key: 'asstSumDone' };
       } else if (step === 'detectForm') {
         rt.manual = { ...m, form: null, formValidated: false };
@@ -475,40 +521,34 @@ export class PublishAssistant {
         rt.manual = { ...m, commentLinks, commentPolicy,
           ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), title: d.title || m.title, excerpt: d.excerpt || m.excerpt,
           form, formValidated: true, formKind: candidate.kind, frameId,
-          candidateId: candidate.candidateId, documentId: candidate.documentId,
-          ...(valid.profileOnly ? { identity: { ...st.settings.identity, name: await this.identityName(cfg), website: cfg.targetUrl }, identityTarget: cfg.targetUrl } : {}) };
+          candidateId: candidate.candidateId, documentId: candidate.documentId };
+        await this.reviewComments(rt,cfg,d.commentExamples || [],signal);
+        await this.prepareIdentity(rt, cfg, signal);
         rt.uiStatus = { key: 'asstFormDone' };
         addLog('publish', `已定位并验证表单（留链方式：${form.linkMethod}）`, 'info', url);
       } else if (step === 'genComment') {
         // 表单已验证后，按已加载评论的外链证据决定正文是否带链接
         await begin('asstGenerating');
+        const identity = await this.prepareIdentity(rt, cfg, signal);
         // 标题与摘要优先复用「获取标题与摘要」的缓存；没点过则自动生成一次（同样缓存，
         // 反复点「生成评论」换一条时不会重复总结）
-        const art = (m.summary != null && m.sumTitle != null)
-          ? { title: m.sumTitle, summary: m.summary, language: m.artLang || '' }
+        const art = (m.summary != null && m.sumTitle != null && typeof m.promotionAllowed === 'boolean')
+          ? { title: m.sumTitle, summary: m.summary, language: m.artLang || '', promotionAllowed: m.promotionAllowed }
           : await abortable(this.summarize(url, m.title, m.excerpt, signal), signal);
-        const identityName = await this.identityName(cfg);
-        const anchorText = bodyLinkEnabled(m) ? selectDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl) : '';
+        const progress = await loadDailyProgress(cfg.projectId);
+        const configuredAnchors = progress?.targets.find((row) => row.targetUrl === cfg.targetUrl)?.anchors || [];
+        const anchorText = art.promotionAllowed ? selectDailyAnchor(progress, cfg.targetUrl) : '';
+        const linked = bodyLinkEnabled({ ...m, promotionAllowed: art.promotionAllowed === true });
         const comment = await generateComment(
           { url, title: art.title, text: art.summary },
           {
             targetUrl: cfg.targetUrl,
-            anchorText, siteIntro: cfg.siteIntro,
+            anchorText, configuredAnchors, promotionAllowed: art.promotionAllowed === true, siteIntro: cfg.siteIntro,
             mainKeyword: cfg.mainKeyword,
-            articleLang: art.language, linkMethod: bodyLinkEnabled(m) ? 'comment_body' : 'plain_text', signal,
+            articleLang: art.language, linkMethod: linked ? 'comment_body' : 'plain_text', signal,
           },
         );
         addLog('ai', comment.includes('<a') ? '评论生成完成（正文内嵌链接）' : '评论生成完成（普通文本）', 'success', url);
-        let identity;
-        try {
-          identity = await generateIdentity({ title: art.title, text: art.summary, name: identityName, signal });
-          addLog('ai', `身份生成：${identity.name} <${identity.email}>`, 'info', url);
-        } catch (e) {
-          check();
-          addLog('ai', `邮箱生成失败，使用设置邮箱并保留已选名字：${e.message}`, 'warn', url);
-          identity = { name: identityName, email: st.settings.identity.email };
-        }
-        identity.website = cfg.targetUrl || st.settings.identity.website || ''; // 填网址栏（留链靠它）
         // 评论译文：仅展示给用户看（评论语言跟随文章，用户未必读得懂），不参与填表；
         // 文章语言与阅读语言一致时跳过；翻译失败不影响主流程
         let translation = '';
@@ -523,7 +563,7 @@ export class PublishAssistant {
         }
         // 评论/译文/昵称/邮箱全部落进 rt.manual，由助手页从快照渲染（每个字段带复制按钮）
         check();
-        rt.manual = { ...m, sumTitle: art.title, summary: art.summary, artLang: art.language, comment, translation, identity, identityTarget: cfg.targetUrl, anchorText };
+        rt.manual = { ...m, ...rt.manual, sumTitle: art.title, summary: art.summary, artLang: art.language, promotionAllowed: art.promotionAllowed === true, comment, translation, identity, anchorText };
         rt.uiStatus = { key: 'asstCommentDone' };
       } else if (step === 'fill') {
         check();
@@ -533,10 +573,8 @@ export class PublishAssistant {
         if (rows.some((r) => r.url === url && r.enabled === false)) throw new Error('该资源已失效，所有项目均已停用');
         // 评论与身份二选一即可填：个人主页类页面只需身份（昵称/邮箱/网址），没有评论框
         if (!m.comment && !m.identity) throw new Error('请先生成评论（或身份），再执行「自动填写表单」');
-        if (m.identityTarget !== cfg.targetUrl) {
-          m.identity = { ...(m.identity || st.settings.identity), name: await this.identityName(cfg), website: cfg.targetUrl };
-          m.identityTarget = cfg.targetUrl; rt.manual = m;
-        }
+        await this.prepareIdentity(rt, cfg, signal);
+        m.identity = rt.manual.identity;
         if (bodyLinkEnabled(m)) validateDailyAnchor(await loadDailyProgress(cfg.projectId), cfg.targetUrl, commentAnchor(m.comment, cfg.targetUrl));
         await begin('asstFilling');
         // 表单识别失败时用默认选择器兜底；仍填不进去可重试，或从助手页复制评论手动粘贴

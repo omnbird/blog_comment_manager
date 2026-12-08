@@ -140,12 +140,30 @@ test('summarizeArticle 返回指定语言的标题与摘要并识别文章语言
   assert.equal(s.title, '中文标题');
   assert.equal(s.summary, '文章讲了三个要点：A、B、C。');
   assert.equal(s.language, 'English');
+  assert.equal(s.promotionAllowed,false);
+  stubFetch('{"summary":"拼字谜题规则","promotionAllowed":true}');
+  assert.equal((await summarizeArticle({title:'规则',text:'正文'})).promotionAllowed,true);
   // 模型没给 title 时回退原标题
   stubFetch('{"title":"","summary":"摘要"}');
   const s2 = await summarizeArticle({ title: 'Orig', text: 'x' });
   assert.equal(s2.title, 'Orig');
   stubFetch('{"title":"t","summary":"  "}');
   await assert.rejects(summarizeArticle({ title: 't', text: 'x' }), /摘要为空/);
+});
+
+test('正文主题限制禁止不相关提及，相关主题最多一次，包含强制链接替换后的重复', async () => {
+  const {generateComment} = await import('../extension/lib/openrouter.js');
+  const article = {title:'文章',text:'正文'};
+  const options = {targetUrl:'https://mine.example',configuredAnchors:['My Brand'],anchorText:'My Brand',linkMethod:'plain_text'};
+  stubFetch('只讨论文章的具体例子。');
+  assert.equal(await generateComment(article,{...options,promotionAllowed:false}),'只讨论文章的具体例子。');
+  stubFetch('这里可以提到 My Brand。');
+  await assert.rejects(generateComment(article,{...options,promotionAllowed:false}),/主题或锚文本次数/);
+  assert.equal(await generateComment(article,{...options,promotionAllowed:true}),'这里可以提到 My Brand。');
+  stubFetch('My Brand 和 My Brand。');
+  await assert.rejects(generateComment(article,options),/主题或锚文本次数/);
+  stubFetch('My Brand 和 {{LINK:其他词}}。');
+  await assert.rejects(generateComment(article,{...options,linkMethod:'comment_body'}),/评论未带链接/);
 });
 
 test('generateComment 评论语言跟随文章语言', async () => {
