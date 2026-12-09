@@ -6,7 +6,7 @@ import { pageUrl, canSubmit, countSubmission, newBacklinkCheck } from '../lib/ba
 import { LIMITS, SUBMIT_HINTS } from '../lib/config.js';
 import { fmtDateTime, sleep } from '../lib/util.js';
 import { readFrames, checkerConfig } from './backlink-checks.js';
-import { localDay, loadDailyProgress, validateDailyAnchor, commentAnchor } from '../lib/daily-plan.js';
+import { localDay, loadDailyProgress, effectiveDailyAnchors, validateDailyAnchor, commentAnchor } from '../lib/daily-plan.js';
 
 export function receiptResult(frames, attempt) {
   const messages = frames.flatMap((f) => f.result.messages.filter((s) => !(attempt.baselineMessages || []).includes(s)));
@@ -90,8 +90,7 @@ export class Submissions {
       if (batch.mode === 'auto' && (data?.hasCaptcha || data?.loginRequired)) throw new Error('网页含验证码或登录要求，请人工处理后使用人工提交模式');
       const anchorText = commentAnchor(rt.manual.comment, cfg.targetUrl);
       const anchorProgress = await loadDailyProgress(cfg.projectId || cfg.targetUrl);
-      const anchorTarget = anchorProgress?.targets.find((r) => r.targetUrl === cfg.targetUrl);
-      const configuredAnchor = !!anchorTarget?.anchors?.length;
+      const configuredAnchor = effectiveDailyAnchors(anchorProgress, cfg.targetUrl).length > 0;
       if (bodyLinkEnabled(rt.manual))
         validateDailyAnchor(anchorProgress, cfg.targetUrl, anchorText);
       const before = await readFrames(tab.id, cfg.targetUrl, rt.manual.comment || '');

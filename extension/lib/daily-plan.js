@@ -95,18 +95,26 @@ export function targetAnchors(row) {
   return normalizeAnchors([...normalizeAnchors(row?.anchors), ...normalizeAnchors(row?.brandAnchors)]);
 }
 
-/** 只在正文允许留链时选词；不把网址栏或资料页伪记成正文锚文本。 */
+/** 当前计划页优先使用自己的词组；留空时继承本项目首页，不改写保存的页面配置。 */
+export function effectiveDailyAnchors(progress, targetUrl) {
+  const target = projectId(targetUrl), home = projectId(progress?.projectId);
+  const rows = progress?.targets || [];
+  const row = rows.find((r) => projectId(r.targetUrl) === target);
+  if (!row) return [];
+  const own = targetAnchors(row);
+  return own.length || target === home ? own : targetAnchors(rows.find((r) => projectId(r.targetUrl) === home));
+}
+
+/** 生成、填表与提交校验共用同一组有效词；不把网址栏或资料页伪记成正文锚文本。 */
 export function selectDailyAnchor(progress, targetUrl, random = Math.random) {
-  const row = progress?.targets.find((r) => r.targetUrl === projectId(targetUrl));
-  const all = targetAnchors(row);
+  const all = effectiveDailyAnchors(progress, targetUrl);
   if (!all.length) return '';
   return all[Math.floor(random() * all.length)];
 }
 
 /** 校验实际生成/编辑后的正文锚文本，而不是只相信生成时的选词。 */
 export function validateDailyAnchor(progress, targetUrl, text) {
-  const row = progress?.targets.find((r) => r.targetUrl === projectId(targetUrl));
-  const all = targetAnchors(row);
+  const all = effectiveDailyAnchors(progress, targetUrl);
   if (!all.length) return;
   const key = anchorKey(text);
   if (!all.some((a) => anchorKey(a) === key)) throw new Error('正文锚文本不在该目标页的允许列表中，请重新生成评论');

@@ -580,7 +580,7 @@ test('只有评论框在关联判断为否时仍按原文和当前内页锚文�
     assert.equal(text,'文章的具体细节');
     return {title:'原文标题',summary:'根据原文得到的具体摘要',language:'中文',promotionAllowed:false,promotionBridge:''};
   };
-  let fills=0,comments=0,forms=0;
+  let fills=0,comments=0,forms=0,expectedAnchor='Exact Inner Anchor';
   a.frameCall=async(_tab,_frame,fn,arg)=>{
     if(fn==='fill') {
       fills++;assert.equal(arg.identity,null);
@@ -588,8 +588,7 @@ test('只有评论框在关联判断为否时仍按原文和当前内页锚文�
       assert.equal(arg.form.author,'');assert.equal(arg.form.email,'');assert.equal(arg.form.url,'');
       assert.equal(arg.comment.includes('<a href='),rt.manual.includeBodyLink!==false);
       if(rt.manual.includeBodyLink!==false) {
-        assert.match(arg.comment,/Exact Inner Anchor<\/a>/);assert.ok(arg.comment.includes(inner));
-        assert.ok(!arg.comment.includes('Homepage Brand'));
+        assert.ok(arg.comment.includes(`>${expectedAnchor}</a>`));assert.ok(arg.comment.includes(inner));
       }
       return {ok:true,filled:{comment:true}};
     }
@@ -603,6 +602,7 @@ test('只有评论框在关联判断为否时仍按原文和当前内页锚文�
     else {
       comments++;assert.ok(prompt.includes('真实的博客读者'),'不能调用身份生成或品牌检查');
       assert.ok(request.messages[1].content.includes('根据原文得到的具体摘要'));
+      assert.ok(prompt.includes(`配置的锚文本候选：["${expectedAnchor}"]`),'写作提及限制也必须使用同一组有效词');
       content=prompt.includes('本条未启用正文链接') ? '针对文章细节的普通评论。' : '文章中的细节可以结合 {{LINK:模型改写的词}} 继续讨论。';
     }
     return {ok:true,json:async()=>({choices:[{message:{content}}]})};
@@ -620,12 +620,23 @@ test('只有评论框在关联判断为否时仍按原文和当前内页锚文�
       assert.equal((await a.onStep(step,1,'comment-only-no-link',activeTabUrl)).ok,true,step);
     assert.equal(rt.manual.includeBodyLink,false);assert.equal(fills,2);
     assert.equal(forms,2);assert.equal(comments,2);
-    // 切到没有锚文本的内页，不能从首页借词或让模型自由选词。
-    st.assistantTask.targetUrl=home+'/unconfigured';rt.manual.includeBodyLink=true;
-    a.summarize=async()=>({title:'原文',summary:'真实摘要',language:'中文',promotionAllowed:true});
+    // 内页留空时继承首页，但链接实际地址仍为内页。
+    await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[
+      {targetUrl:home,count:1,anchors:['Homepage Brand']},{targetUrl:inner,count:1}]});
+    rt.manual.includeBodyLink=true;expectedAnchor='Homepage Brand';
+    assert.equal((await a.onStep('genComment',1,'inherited-anchor',activeTabUrl)).ok,true);
+    assert.equal(rt.manual.anchorText,'Homepage Brand');
+    assert.equal((await a.onStep('fill',1,'inherited-fill',activeTabUrl)).ok,true);
+    assert.equal(comments,3);assert.equal(fills,3);
+    await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[
+      {targetUrl:home,count:1,anchors:['Updated Home']},{targetUrl:inner,count:1}]});
+    const stale=await a.onStep('fill',1,'stale-inherited-anchor',activeTabUrl);
+    assert.equal(stale.ok,false);assert.match(stale.error,/允许列表/);
+    // 两处都没词才提示补充，不能由模型自由选词。
+    await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[{targetUrl:home,count:1},{targetUrl:inner,count:1}]});
     const missing=await a.onStep('genComment',1,'missing-anchor',activeTabUrl);
-    assert.equal(missing.ok,false);assert.match(missing.error,/当前目标页添加.*锚文本/);
-    assert.equal(comments,2);
+    assert.equal(missing.ok,false);assert.match(missing.error,/当前目标页或项目首页添加.*锚文本/);
+    assert.equal(comments,3);
   } finally {globalThis.fetch=fetch;chrome.tabs.get=get;LIMITS.aiDelayMs=delay;}
 });
 

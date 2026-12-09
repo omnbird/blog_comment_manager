@@ -81,6 +81,31 @@ test('3/3/2/2 计划按目标选词，每个目标只从自己的词组中随机
   assert.equal(progress.anchorCounts[anchorKey('spelling bee answers today')],2);
 });
 
+test('内页未配词时正文继承本项目首页，生成和校验一致，显式配置仍优先且不改写原配置',async()=>{
+  const {effectiveDailyAnchors,selectDailyAnchor,validateDailyAnchor}=await import('../extension/lib/daily-plan.js');
+  const inner=home+'/empty',own=home+'/own';
+  const targets=normalizeDailyTargets([{targetUrl:home,count:0,anchors:['Home One','Home Two']},
+    {targetUrl:inner,count:1},{targetUrl:own,count:1,anchors:['Inner Only']}],home);
+  const progress=dailyProgress(project,plan(targets),[],now);
+  assert.deepEqual(effectiveDailyAnchors(progress,inner),['Home One','Home Two']);
+  assert.equal(selectDailyAnchor(progress,inner,()=>0),'Home One');
+  assert.equal(selectDailyAnchor(progress,inner,()=>0.99),'Home Two');
+  assert.doesNotThrow(()=>validateDailyAnchor(progress,inner,'home one'));
+  assert.throws(()=>validateDailyAnchor(progress,inner,'Other Brand'),/允许列表/);
+  assert.equal(selectDailyAnchor(progress,own),'Inner Only');
+  assert.throws(()=>validateDailyAnchor(progress,own,'Home One'),/允许列表/);
+  assert.deepEqual(progress.targets.find((r)=>r.targetUrl===inner).anchors,[]);
+  assert.equal(targets.find((r)=>r.targetUrl===inner).anchors,undefined);
+  assert.deepEqual(effectiveDailyAnchors(progress,home+'/outside-plan'),[]);
+  assert.deepEqual(effectiveDailyAnchors(progress,'https://other.example'),[]);
+  assert.deepEqual(effectiveDailyAnchors(null,inner),[]);
+  progress.targets.find((r)=>r.targetUrl===home).anchors=['Updated Home'];
+  assert.equal(selectDailyAnchor(progress,inner),'Updated Home');
+  assert.throws(()=>validateDailyAnchor(progress,inner,'Home One'),/允许列表/);
+  progress.targets.find((r)=>r.targetUrl===home).anchors=[];
+  assert.equal(selectDailyAnchor(progress,inner),'');
+});
+
 test('词频仅作记录，不限制重复选择；历史日期和项目隔离', async () => {
   const { selectDailyAnchor, validateDailyAnchor } = await import('../extension/lib/daily-plan.js');
   const targets=normalizeDailyTargets([{targetUrl:home,count:2,anchors:['Shared Word']},{targetUrl:home+'/a',count:2,anchors:[' shared   word ','another']}],home);

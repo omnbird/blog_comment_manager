@@ -16,7 +16,7 @@ import { PUBLISH_SELECTORS, SUBMIT_HINTS, LIMITS } from '../lib/config.js';
 import { idbGet, idbPut, idbPutAll, idbGetAll, idbUpdate } from '../lib/idb.js';
 import { fmtDateTime, samePageUrl, classifySubmitResult, sleep, waitTabComplete, abortable, resourceAnnotationMap } from '../lib/util.js';
 import { projectId, belongsToProject } from '../lib/projects.js';
-import { loadDailyProgress, selectDailyAnchor, validateDailyAnchor, commentAnchor } from '../lib/daily-plan.js';
+import { loadDailyProgress, effectiveDailyAnchors, selectDailyAnchor, validateDailyAnchor, commentAnchor } from '../lib/daily-plan.js';
 import { newBacklinkCheck, pageUrl, manualSubmissionTime } from '../lib/backlink-log.js';
 import { detectForm, generateComment, generateIdentity, summarizeArticle, translateComment, assessCommentExamples } from '../lib/openrouter.js';
 
@@ -118,9 +118,7 @@ export class PublishAssistant {
   /** 昵称优先使用当前页词组；计划中的内页未配词时继承项目首页词组。 */
   async identityName(cfg) {
     const progress = await loadDailyProgress(cfg.projectId);
-    const target = progress?.targets.find((row) => row.targetUrl === projectId(cfg.targetUrl));
-    const name = selectDailyAnchor(progress, cfg.targetUrl)
-      || (target && projectId(cfg.targetUrl) !== projectId(cfg.projectId) ? selectDailyAnchor(progress, cfg.projectId) : '');
+    const name = selectDailyAnchor(progress, cfg.targetUrl);
     if (!name) throw new Error('请先在每日发布设置中，为当前目标页或项目首页添加锚文本，作为发布名字备选');
     return name;
   }
@@ -595,13 +593,13 @@ export class PublishAssistant {
           ? { title: m.sumTitle, summary: m.summary, language: m.artLang || '', promotionAllowed: m.promotionAllowed, promotionBridge:m.promotionBridge || '' }
           : await abortable(this.summarize(url, m.title, m.excerpt, signal), signal);
         const progress = await loadDailyProgress(cfg.projectId);
-        const configuredAnchors = progress?.targets.find((row) => row.targetUrl === cfg.targetUrl)?.anchors || [];
+        const configuredAnchors = effectiveDailyAnchors(progress, cfg.targetUrl);
         // 单评论框按用户要求始终提供带链接草稿，关联判断仅供写作参考，不作拦截。
         const requireBodyLink = isCommentOnlyForm(m) && bodyLinkRequested(m);
         const anchorText = art.promotionAllowed || requireBodyLink ? selectDailyAnchor(progress, cfg.targetUrl) : '';
         const linked = bodyLinkEnabled({ ...m, promotionAllowed: art.promotionAllowed === true });
         if (linked && isCommentOnlyForm(m) && !anchorText)
-          throw new Error('请先在每日发布设置中，为当前目标页添加正文链接使用的锚文本');
+          throw new Error('请先在每日发布设置中，为当前目标页或项目首页添加正文链接使用的锚文本');
         const comment = await generateComment(
           { url, title: art.title, text: art.summary },
           {
