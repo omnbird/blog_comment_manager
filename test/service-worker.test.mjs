@@ -692,6 +692,29 @@ test('每日锚文本保存后重载小状态仍从 IDB 恢复，次日沿用并
   assert.deepEqual((await sendMsg({type:'dailyPlan:get',date:tomorrow})).plan.targets,targets);
 });
 
+test('只有评论框时快照默认开启正文链接，无外链样例也可关闭和重开，失去验证后不放行',async()=>{
+  const {idbClear}=await import('../extension/lib/idb.js');
+  await idbClear('publishAttempts');
+  const st=getState(),home='https://comment-only-target.example',url='https://comment-only-resource.example/post';
+  st.assistantTask={projectId:home,targetUrl:home};
+  const rt={tabId:25,resourceUrl:url,manual:{formKind:'blog_comment',formValidated:true,
+    formFields:{author:false,email:false,website:false,other:false},commentLinks:{found:false},comment:'旧评论'}};
+  st.publishRuntime=rt;
+  const message={type:'pub:setBodyLink',expectedTabId:25,resourceUrl:url,targetUrl:home};
+  try {
+    let result=await sendMsg({type:'getSnapshot'});
+    assert.equal(result.snapshot.publish.manual.commentOnly,true);
+    assert.equal(result.snapshot.publish.manual.bodyLinkAvailable,true);
+    assert.equal(result.snapshot.publish.manual.includeBodyLink,true);
+    result=await sendMsg({...message,enabled:false});
+    assert.equal(result.ok,true);assert.equal(rt.manual.comment,null);
+    assert.equal(result.snapshot.publish.manual.includeBodyLink,false);
+    assert.equal((await sendMsg({...message,enabled:true})).ok,true);
+    rt.manual.formValidated=false;
+    assert.equal((await sendMsg({...message,enabled:true})).ok,false);
+  } finally {st.publishRuntime=null;}
+});
+
 test('删除资源真实移除全部来源归档，重新读取和重载后仍不存在，历史和同域其他页保留',async()=>{
   const {idbPut,idbGet}=await import('../extension/lib/idb.js');
   const {load}=await import('../extension/lib/storage.js');

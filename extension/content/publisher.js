@@ -48,16 +48,18 @@
   function findSubmitIn(scope, submitSel, allowDisabled = false) {
     const sc = scope || document;
     const available = (el) => visible(el) && (allowDisabled || (!el.disabled && el.getAttribute('aria-disabled') !== 'true'));
+    const configuredText = (el) => (pageSelectors.submitText || []).includes(
+      ((el.value || '') + ' ' + (el.textContent || '')).replace(/\s+/g, ' ').trim().toLowerCase());
     const bySel = submitSel ? q(submitSel, sc) : null;
     if (available(bySel)) return bySel;
     const explicit = qa('input[type="submit"], button[type="submit"], .submit, #submit', sc).find(available);
     if (explicit) return explicit;
     const byText = qa('button, input[type="button"]', sc)
-      .find((el) => available(el) && SUBMIT_HINT.test(((el.value || '') + ' ' + (el.textContent || '')).trim()));
+      .find((el) => available(el) && (configuredText(el) || SUBMIT_HINT.test(((el.value || '') + ' ' + (el.textContent || '')).trim())));
     if (byText) return byText;
     return qa((pageSelectors.submitAction || []).join(','), sc).find((el) => available(el)
-      && /^(publish(?: comment| reply)?|submit(?: comment| reply)?|post(?: comment| reply)?|send(?: comment| reply)?|提交(?:评论)?|发表(?:评论)?|发布(?:评论)?)$/i
-        .test((el.textContent || '').replace(/\s+/g, ' ').trim())) || null;
+      && (configuredText(el) || /^(publish(?: comment| reply)?|submit(?: comment| reply)?|post(?: comment| reply)?|send(?: comment| reply)?|提交(?:评论)?|发表(?:评论)?|发布(?:评论)?)$/i
+        .test((el.textContent || '').replace(/\s+/g, ' ').trim()))) || null;
   }
 
   /** 归一化域名：支持完整 URL 或裸域名，去 www、转小写 */
@@ -282,14 +284,26 @@
     const find = (selector) => {
       try { return q(selector, scope) || (selector && target.matches(selector) ? target : null); } catch { return null; }
     };
-    const comment = find(form.comment), website = find(form.url);
+    // 可选身份字段以当前候选内真正可编辑的输入框为准，不依赖 AI 是否猜了选择器。
+    const optionalField = (selector, defaults) => [selector, ...(defaults || [])]
+      .flatMap((s) => qa(s, scope)).find((el) => el.tagName === 'INPUT'
+        && ['text', 'email', 'url'].includes(el.type) && editable(el)) || null;
+    const comment = find(form.comment), website = optionalField(form.url, pageSelectors.website);
+    const author = optionalField(form.author, pageSelectors.author), email = optionalField(form.email, pageSelectors.email);
     const button = findSubmitIn(scope, form.submit, true);
     const profileOnly = candidate.kind === 'profile';
     if ((!profileOnly && (!editable(comment) || comment !== target))
       || (profileOnly && (!editable(website) || website !== target))
       || !button || !scope.contains(button)) return { ok: false, error: '识别出的字段或提交按钮不在当前可填写表单中' };
+    const otherInputs = qa('input', scope).some((el) => editable(el)
+      && !['hidden', 'submit', 'button', 'reset', 'checkbox', 'radio', 'image'].includes(el.type)
+      && ![author, email, website].includes(el));
+    const actualFields = { author: !!author, email: !!email, website: !!website, other: otherInputs };
+    if (Object.entries(cfg.formFields || {}).some(([key, value]) => typeof value === 'boolean' && actualFields[key] !== value))
+      return { ok: false, error: '表单身份字段已改变，请重新检测后再准备' };
     markElement(target);
-    return { ok: true, hasWebsite: editable(website), profileOnly };
+    return { ok: true, hasWebsite: !!website, hasAuthor: !!author, hasEmail: !!email, hasOtherInputs: otherInputs, profileOnly,
+      fields: { author: author ? selectorFor(author) : '', email: email ? selectorFor(email) : '', url: website ? selectorFor(website) : '' } };
   }
 
   // ---------- fill：填表 ----------
@@ -302,7 +316,7 @@
       const identity = cfg.identity || {};
       const filled = { comment: false, author: false, email: false, website: false };
 
-      const valid = validateForm({ form, candidateId: cfg.candidateId });
+      const valid = validateForm({ form, candidateId: cfg.candidateId, formFields: cfg.formFields });
       if (!valid.ok) return valid;
       const scopeHint = formCandidates[cfg.candidateId].scope;
       const scopes = [scopeHint];

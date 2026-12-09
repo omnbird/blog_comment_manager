@@ -16,6 +16,7 @@ import { CollectController } from './collect.js';
 import { PublishAssistant } from './publish.js';
 import { testKey } from '../lib/openrouter.js';
 import { aiHasKey, activeAiProvider } from '../lib/ai-provider.js';
+import { bodyLinkAvailable, bodyLinkRequested, isCommentOnlyForm } from '../lib/workflow.js';
 
 import { scheduledChecks } from '../lib/scheduled-checks.js';
 
@@ -173,8 +174,9 @@ async function snapshot() {
               comment: m.comment || '', translation: m.translation || '',
               formDetected: !!m.form, formKind: m.formKind || '',
               commentPolicy: m.commentPolicy || '',
-              bodyLinkAvailable: m.formKind !== 'profile' && m.commentLinks?.found === true,
-              includeBodyLink: m.formKind !== 'profile' && m.commentLinks?.found === true && m.includeBodyLink === true,
+              bodyLinkAvailable: bodyLinkAvailable(m),
+              includeBodyLink: bodyLinkRequested(m),
+              ...(isCommentOnlyForm(m) ? {commentOnly:true} : {}),
               ...(m.commentReview ? {commentReview:m.commentReview} : {}),
               ...(m.articleUrl ? {articleUrl:m.articleUrl} : {}),
               ...(m.articleVerified === false && m.formKind !== 'profile' ? {manualCommentOnly:true} : {}),
@@ -879,8 +881,8 @@ async function handleMessage(msg, sender) {
       const rt = getState().publishRuntime;
       if (!rt || rt.tabId !== msg.expectedTabId || rt.resourceUrl !== msg.resourceUrl
         || projectId(msg.targetUrl) !== projectId(taskTargetUrl())) return { ok:false, error:'项目或页面已改变' };
-      if (typeof msg.enabled !== 'boolean' || rt.manual?.formKind === 'profile' || rt.manual?.commentLinks?.found !== true)
-        return { ok:false, error:'未发现其他评论的正文外链，不能启用正文链接' };
+      if (typeof msg.enabled !== 'boolean' || !bodyLinkAvailable(rt.manual))
+        return { ok:false, error:'未确认只有评论框，且未发现其他评论的正文外链，不能启用正文链接' };
       if ((await idbGetAll('publishAttempts')).some((a) => a.state === 'submitting'))
         return { ok:false, error:'当前已提交，请先确认结果，不能更改正文链接策略' };
       await submissions.stop('正文链接设置已修改，请重新生成并填表');

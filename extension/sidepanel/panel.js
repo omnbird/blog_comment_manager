@@ -216,6 +216,7 @@ function renderWorkspace() {
   $('#article-source-hint').hidden = !safeOriginal;
   $('#article-source-link').href = safeOriginal || '#';
   renderCommentReview(s,locked);
+  $('#comment-only-hint').hidden = !s.manual?.commentOnly || s.manual?.manualCommentOnly;
   $('#prepare').disabled = s.busy || transitionBusy || locked;
   $('#body-link-option').hidden = !s.manual?.bodyLinkAvailable;
   $('#body-link-enabled').checked = !!s.manual?.includeBodyLink;

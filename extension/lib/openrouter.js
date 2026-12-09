@@ -138,6 +138,7 @@ export async function detectForm({ formHtml, pageUrl, signal }) {
     '你是表单识别助手。从博客评论表单或可编辑资料页表单的 HTML 中找出字段选择器。资料页可能没有评论框，只认当前表单的字段；不要选择登录/注册表单。',
     '优先使用 id 选择器（如 #comment），其次 name 属性（如 textarea[name="comment"]）。',
     '评论框可能是可见的 contenteditable 富文本编辑区（如 .fr-element），不要选择编辑器背后隐藏的 textarea，也不要选择隐藏的网址、昵称或邮箱字段。',
+    '已登录的评论表单可能只有评论框和提交按钮，这是有效评论表单；昵称、邮箱和网址均可为空，不要把当前账号文字或其他表单的字段当作身份输入框。',
     'linkMethod 表示该站留外链的方式：website_field(有独立网址输入框) / comment_body(只能在正文放链接) / author_link(昵称带链接)。',
     '只输出 JSON：',
     '{"comment":"正文选择器","author":"昵称选择器","email":"邮箱选择器","url":"网址选择器(无则空串)",',

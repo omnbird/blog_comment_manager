@@ -38,3 +38,11 @@ test('只有人工明确确认才能绕过缺少品牌示例，资料页无需�
   assert.equal(commentReviewAllowed({formKind:'profile'}),true);
   assert.equal(commentReviewAllowed({commentReview:{accepted:false}}),false);
 });
+
+test('只有评论框无需品牌昵称确认，字段未验证或仍有昵称栏时继续拦截',()=>{
+  const manual={formValidated:true,formKind:'blog_comment',formFields:{author:false,email:false,website:false,other:false}};
+  assert.equal(commentReviewAllowed(manual),true);
+  assert.doesNotThrow(()=>requireCommentReview(manual));
+  assert.equal(commentReviewAllowed({...manual,formValidated:false}),false);
+  assert.equal(commentReviewAllowed({...manual,formFields:{...manual.formFields,author:true}}),false);
+});

@@ -1,4 +1,4 @@
-import { bodyLinkEnabled } from '../lib/workflow.js';
+import { bodyLinkEnabled, isCommentOnlyForm } from '../lib/workflow.js';
 import { buildCommentReview, requireCommentReview, normalizeCommentSample } from '../lib/comment-review.js';
 import { articleFields, requireArticleContext, commentPromotionContext } from '../lib/article-context.js';
 import { waitForFormCandidate } from '../lib/form-readiness.js';
@@ -129,6 +129,10 @@ export class PublishAssistant {
   async prepareIdentity(rt, cfg, signal) {
     const m = rt.manual || {}, st = getState();
     requireCommentReview(m);
+    if (isCommentOnlyForm(m)) {
+      rt.manual = { ...m, identity: null, identityTarget: '', identityResource: '' };
+      return null;
+    }
     if (m.identityTarget === cfg.targetUrl && m.identityResource === rt.resourceUrl
       && m.identity?.name) return m.identity;
     const name = await this.identityName(cfg);
@@ -153,6 +157,11 @@ export class PublishAssistant {
   /** 每次检测核对样例，样例或文档改变时旧确认作废；失败仍交由用户决定。 */
   async reviewComments(rt, cfg, samples, signal) {
     if (rt.manual.formKind === 'profile') return;
+    if (isCommentOnlyForm(rt.manual)) {
+      // 没有昵称栏就不检查品牌昵称；正文是否留链由本条设置单独决定。
+      delete rt.manual.commentReview;
+      return;
+    }
     const fingerprint = JSON.stringify([rt.resourceUrl,cfg.targetUrl,rt.manual.documentId,samples]);
     if (rt.manual.commentReview?.fingerprint === fingerprint) return;
     let result = {};
@@ -558,24 +567,26 @@ export class PublishAssistant {
         }
         const commentLinks = await this.saveCommentLinkEvidence(rt.sourceUrl || url, d.commentLinks);
         check();
-        const linked = bodyLinkEnabled({ ...m, commentLinks, formKind: candidate.kind });
+        const formFields = { author: valid.hasAuthor, email: valid.hasEmail, website: valid.hasWebsite, other: valid.hasOtherInputs };
+        if (valid.fields) Object.assign(form, valid.fields);
+        const linked = bodyLinkEnabled({ ...m, commentLinks, formKind: candidate.kind, formValidated: true, formFields });
         form.linkMethod = candidate.kind === 'profile' ? 'website_field' : linked ? 'comment_body' : valid.hasWebsite ? 'website_field' : 'plain_text';
         const commentPolicy = linked ? 'linked' : 'plain';
         rt.manual = { ...m, commentLinks, commentPolicy,
           ...(m.commentPolicy !== commentPolicy ? { comment: null, translation: '' } : {}), ...articleFields(m,d),
-          form, formValidated: true, formKind: candidate.kind, frameId,
+          form, formFields, formValidated: true, formKind: candidate.kind, frameId,
           candidateId: candidate.candidateId, documentId: candidate.documentId };
         await this.reviewComments(rt,cfg,d.commentExamples || [],signal);
         await this.prepareIdentity(rt, cfg, signal);
         rt.uiStatus = { key: 'asstFormDone' };
         addLog('publish', `已定位并验证表单（留链方式：${form.linkMethod}）`, 'info', url);
       } else if (step === 'prepareIdentity') {
-        const valid=await abortable(this.frameCall(tab.id,m.frameId || 0,'validateForm',{form:m.form,candidateId:m.candidateId},m.documentId),signal);
+        const valid=await abortable(this.frameCall(tab.id,m.frameId || 0,'validateForm',{form:m.form,candidateId:m.candidateId,formFields:m.formFields},m.documentId),signal);
         if(!valid?.ok)throw Object.assign(new Error('表单已改变，请重新检测后再准备'),{code:'form_unavailable'});
         await begin('preparingPublishIdentity');
         await this.prepareIdentity(rt,cfg,signal);
       } else if (step === 'genComment') {
-        // 表单已验证后，按已加载评论的外链证据决定正文是否带链接
+        // 只有评论框时默认正文留链，其他表单继续按已加载评论证据与用户开关决定。
         await begin('asstGenerating');
         const identity = await this.prepareIdentity(rt, cfg, signal);
         // 标题与摘要优先复用「获取标题与摘要」的缓存；没点过则自动生成一次（同样缓存，
@@ -587,6 +598,8 @@ export class PublishAssistant {
         const configuredAnchors = progress?.targets.find((row) => row.targetUrl === cfg.targetUrl)?.anchors || [];
         const anchorText = art.promotionAllowed ? selectDailyAnchor(progress, cfg.targetUrl) : '';
         const linked = bodyLinkEnabled({ ...m, promotionAllowed: art.promotionAllowed === true });
+        if (linked && isCommentOnlyForm(m) && !anchorText)
+          throw new Error('请先在每日发布设置中，为当前目标页添加正文链接使用的锚文本');
         const comment = await generateComment(
           { url, title: art.title, text: art.summary },
           {
@@ -634,7 +647,7 @@ export class PublishAssistant {
         const current = await chrome.tabs.get(tab.id);
         if (current.url?.split('#')[0] !== url.split('#')[0]) throw new Error('页面已改变，请重新准备');
         const f = await abortable(this.frameCall(tab.id, m.frameId || 0, 'fill',
-          { form, candidateId: m.candidateId, comment: m.comment, identity: m.identity, mode: 'semi', resourceUrl: url }, m.documentId), signal);
+          { form, formFields: m.formFields, candidateId: m.candidateId, comment: m.comment, identity: m.identity, mode: 'semi', resourceUrl: url }, m.documentId), signal);
         check();
         if (!f || !f.ok) throw new Error((f && f.error) || '未知错误');
         addLog('publish', `表单已填入（正文:${f.filled.comment ? '✓' : '✗'} 昵称:${f.filled.author ? '✓' : '✗'} 邮箱:${f.filled.email ? '✓' : '✗'} 网址:${f.filled.website ? '✓' : '✗'}）`, 'info', url);

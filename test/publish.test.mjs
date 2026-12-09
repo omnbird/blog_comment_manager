@@ -561,6 +561,73 @@ test('富文本候选使用规则已定位的可见编辑区，覆盖 AI 选中�
   } finally { globalThis.fetch = originalFetch; LIMITS.aiDelayMs = delay; }
 });
 
+test('只有评论框直接按原文和当前内页锚文本生成填表，跳过品牌检查与身份，关闭链接后重检仍保留',async()=>{
+  const {idbPut}=await import('../extension/lib/idb.js');
+  const {localDay}=await import('../extension/lib/daily-plan.js');
+  const {LIMITS}=await import('../extension/lib/config.js');
+  const st=getState(),a=assistant(),fetch=globalThis.fetch,get=chrome.tabs.get,delay=LIMITS.aiDelayMs;
+  const home='https://comment-only.example',inner=home+'/tool';
+  activeTabUrl='https://signed-in-blog.example/post';
+  st.assistantTask={projectId:home,targetUrl:inner};st.settings.openrouterKey='test-key';st.settings.summaryLang='zh';
+  await idbPut('projects',{id:home,targetUrl:home});
+  await idbPut('dailyPlans',{projectId:home,date:localDay(),targets:[
+    {targetUrl:home,count:1,anchors:['Homepage Brand']},{targetUrl:inner,count:1,anchors:['Exact Inner Anchor']} ]});
+  const rt={tabId:1,resourceUrl:activeTabUrl,manual:{}};st.publishRuntime=rt;a.bind=async()=>rt;
+  a.identityName=async()=>{throw new Error('不应准备昵称');};
+  a.detectAll=async()=>({articleVerified:true,title:'原文',excerpt:'文章的具体细节',commentLinks:{found:false},
+    commentExamples:[{name:'普通用户',text:'样例不能作为原文'}],forms:[{kind:'blog_comment',visible:true,candidateId:0,commentSelector:'#message',html:'<form>只有评论框</form>'}]});
+  a.summarize=async(_url,_title,text)=>{
+    assert.equal(text,'文章的具体细节');
+    return {title:'原文标题',summary:'根据原文得到的具体摘要',language:'中文',promotionAllowed:true,promotionBridge:'真实关联'};
+  };
+  let fills=0,comments=0,forms=0;
+  a.frameCall=async(_tab,_frame,fn,arg)=>{
+    if(fn==='fill') {
+      fills++;assert.equal(arg.identity,null);
+      assert.deepEqual(arg.formFields,{author:false,email:false,website:false,other:false});
+      assert.equal(arg.form.author,'');assert.equal(arg.form.email,'');assert.equal(arg.form.url,'');
+      assert.equal(arg.comment.includes('<a href='),rt.manual.includeBodyLink!==false);
+      if(rt.manual.includeBodyLink!==false) {
+        assert.match(arg.comment,/Exact Inner Anchor<\/a>/);assert.ok(arg.comment.includes(inner));
+        assert.ok(!arg.comment.includes('Homepage Brand'));
+      }
+      return {ok:true,filled:{comment:true}};
+    }
+    return {ok:true,hasAuthor:false,hasEmail:false,hasWebsite:false,hasOtherInputs:false,fields:{author:'',email:'',url:''}};
+  };
+  chrome.tabs.get=async()=>({id:1,url:activeTabUrl});LIMITS.aiDelayMs=0;
+  globalThis.fetch=async(_url,init)=>{
+    const request=JSON.parse(init.body),prompt=request.messages[0].content;
+    let content;
+    if(prompt.includes('表单识别助手')) { forms++;content='{"comment":"#message","author":"#invented","email":"#invented","url":"#invented","submit":"#send"}'; }
+    else {
+      comments++;assert.ok(prompt.includes('真实的博客读者'),'不能调用身份生成或品牌检查');
+      assert.ok(request.messages[1].content.includes('根据原文得到的具体摘要'));
+      content=prompt.includes('本条未启用正文链接') ? '针对文章细节的普通评论。' : '文章中的细节可以结合 {{LINK:模型改写的词}} 继续讨论。';
+    }
+    return {ok:true,json:async()=>({choices:[{message:{content}}]})};
+  };
+  try {
+    for(const step of ['checkForm','detectForm','summarize','genComment','fill']) {
+      const result=await a.onStep(step,1,'comment-only',activeTabUrl);
+      assert.equal(result.ok,true,`${step}: ${result.error}`);
+    }
+    assert.equal(rt.manual.commentReview,undefined);assert.equal(rt.manual.identity,null);
+    assert.equal(rt.stage,'awaiting_review');assert.equal(fills,1);
+    rt.manual.includeBodyLink=false;
+    for(const step of ['checkForm','detectForm','genComment','fill'])
+      assert.equal((await a.onStep(step,1,'comment-only-no-link',activeTabUrl)).ok,true,step);
+    assert.equal(rt.manual.includeBodyLink,false);assert.equal(fills,2);
+    assert.equal(forms,2);assert.equal(comments,2);
+    // 切到没有锚文本的内页，不能从首页借词或让模型自由选词。
+    st.assistantTask.targetUrl=home+'/unconfigured';rt.manual.includeBodyLink=true;
+    a.summarize=async()=>({title:'原文',summary:'真实摘要',language:'中文',promotionAllowed:true});
+    const missing=await a.onStep('genComment',1,'missing-anchor',activeTabUrl);
+    assert.equal(missing.ok,false);assert.match(missing.error,/当前目标页添加.*锚文本/);
+    assert.equal(comments,2);
+  } finally {globalThis.fetch=fetch;chrome.tabs.get=get;LIMITS.aiDelayMs=delay;}
+});
+
 test('评论正文外链证据全局保存，不改人工标注和启停状态', async () => {
   const url = 'https://evidence.example/article';
   await idbPutAll('analysis', [

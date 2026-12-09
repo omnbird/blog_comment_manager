@@ -1,5 +1,6 @@
 /** 已有评论品牌示例：只引用采集样例，不把未发现当作网站拒绝证据。 */
 import { LIMITS } from './config.js';
+import { isCommentOnlyForm } from './workflow.js';
 
 /** 老式日记把明确日期直接放在昵称标题里，单独解析，避免把日期当昵称。 */
 export function normalizeCommentSample(sample) {
@@ -25,7 +26,8 @@ export function buildCommentReview(samples, result = {}, now = Date.now()) {
 }
 
 export function commentReviewAllowed(manual = {}) {
-  return manual.formKind === 'profile' || manual.commentReview?.status === 'brand_found' || manual.commentReview?.accepted === true;
+  return manual.formKind === 'profile' || isCommentOnlyForm(manual)
+    || manual.commentReview?.status === 'brand_found' || manual.commentReview?.accepted === true;
 }
 
 export function requireCommentReview(manual) {

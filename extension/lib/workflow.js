@@ -41,7 +41,24 @@ export function homeNextAction(snapshot) {
   return 'publish';
 }
 
-/** 正文链接必须同时具备已加载评论证据与本条用户许可。 */
+/** 仅在实际验证过昵称、邮箱、网址均不存在时，才视为只有评论框。 */
+export function isCommentOnlyForm(manual = {}) {
+  return manual.formValidated === true && manual.formKind === 'blog_comment'
+    && manual.formFields?.author === false && manual.formFields?.email === false
+    && manual.formFields?.website === false && manual.formFields?.other === false;
+}
+
+/** 只有评论框时允许直接正文留链；其他表单沿用已有评论证据。 */
+export function bodyLinkAvailable(manual = {}) {
+  return manual.formKind !== 'profile' && (isCommentOnlyForm(manual) || manual.commentLinks?.found === true);
+}
+
+/** 只有评论框默认开启，人工关闭后重检仍保留；自然关联判断始终有效。 */
+export function bodyLinkRequested(manual = {}) {
+  return bodyLinkAvailable(manual) && (manual.includeBodyLink === true
+    || (isCommentOnlyForm(manual) && manual.includeBodyLink !== false));
+}
+
 export function bodyLinkEnabled(manual = {}) {
-  return manual.formKind !== 'profile' && manual.commentLinks?.found === true && manual.includeBodyLink === true && manual.promotionAllowed !== false;
+  return bodyLinkRequested(manual) && manual.promotionAllowed !== false;
 }

@@ -156,6 +156,7 @@ export const PUBLISH_SELECTORS = {
   email: ['#email', 'input[name="email"]'],
   website: ['#url', '#website', '#user_url', 'input[name="url"]', 'input[name="website"]', 'input[name="user_url"]', 'input[name="homepage"]', 'input[type="url"]'],
   submit: ['#submit', 'input[type="submit"]', 'button[type="submit"]'],
+  submitText: ['comentar', 'enviar comentario', 'publicar comentario'],
   commentExpandOnFocus: ['textarea[aria-label="Enter Comment"]'],
   submitAction: ['a[onclick]', 'a[href^="javascript:"]', '[role="button"]'],
   commentScope: ['#IDCommentsNewThread', '#IDCommentReplyDiv'],
