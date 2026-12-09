@@ -1,4 +1,4 @@
-import { bodyLinkEnabled, isCommentOnlyForm } from '../lib/workflow.js';
+import { bodyLinkEnabled, bodyLinkRequested, isCommentOnlyForm } from '../lib/workflow.js';
 import { buildCommentReview, requireCommentReview, normalizeCommentSample } from '../lib/comment-review.js';
 import { articleFields, requireArticleContext, commentPromotionContext } from '../lib/article-context.js';
 import { waitForFormCandidate } from '../lib/form-readiness.js';
@@ -596,7 +596,9 @@ export class PublishAssistant {
           : await abortable(this.summarize(url, m.title, m.excerpt, signal), signal);
         const progress = await loadDailyProgress(cfg.projectId);
         const configuredAnchors = progress?.targets.find((row) => row.targetUrl === cfg.targetUrl)?.anchors || [];
-        const anchorText = art.promotionAllowed ? selectDailyAnchor(progress, cfg.targetUrl) : '';
+        // 单评论框按用户要求始终提供带链接草稿，关联判断仅供写作参考，不作拦截。
+        const requireBodyLink = isCommentOnlyForm(m) && bodyLinkRequested(m);
+        const anchorText = art.promotionAllowed || requireBodyLink ? selectDailyAnchor(progress, cfg.targetUrl) : '';
         const linked = bodyLinkEnabled({ ...m, promotionAllowed: art.promotionAllowed === true });
         if (linked && isCommentOnlyForm(m) && !anchorText)
           throw new Error('请先在每日发布设置中，为当前目标页添加正文链接使用的锚文本');
@@ -604,7 +606,7 @@ export class PublishAssistant {
           { url, title: art.title, text: art.summary },
           {
             targetUrl: cfg.targetUrl,
-            anchorText, configuredAnchors, promotionAllowed: art.promotionAllowed === true, promotionBridge:art.promotionBridge || '', siteIntro: cfg.siteIntro,
+            anchorText, configuredAnchors, promotionAllowed: art.promotionAllowed === true, requireBodyLink, promotionBridge:art.promotionBridge || '', siteIntro: cfg.siteIntro,
             mainKeyword: cfg.mainKeyword,
             articleLang: art.language, linkMethod: linked ? 'comment_body' : 'plain_text', signal,
           },

@@ -166,6 +166,26 @@ test('正文主题限制禁止不相关提及，相关主题最多一次，包�
   await assert.rejects(generateComment(article,{...options,linkMethod:'comment_body'}),/评论未带链接/);
 });
 
+test('用户要求带链接时关联判断为否也必须保留指定锚文本，未生成链接则报错',async()=>{
+  const {generateComment}=await import('../extension/lib/openrouter.js');
+  const requests=[];
+  globalThis.fetch=async(_url,init)=>{
+    requests.push(JSON.parse(init.body));
+    return {ok:true,json:async()=>({choices:[{message:{content:'文章中的具体细节值得进一步讨论。另外也可看看 {{LINK:模型改词}}。'}}]})};
+  };
+  const article={title:'原文',text:'文章的具体摘要'};
+  const options={targetUrl:'https://required-link.example/tool',configuredAnchors:['Exact Anchor'],anchorText:'Exact Anchor',
+    promotionAllowed:false,requireBodyLink:true,linkMethod:'plain_text'};
+  const comment=await generateComment(article,options);
+  assert.ok(comment.includes(options.targetUrl));assert.ok(comment.includes('>Exact Anchor</a>'));
+  const prompt=requests[0].messages[0].content;
+  assert.ok(prompt.includes('主题关联较弱也不能省略'));
+  assert.ok(!prompt.includes('没有自然过渡就只回应原文'));
+  assert.ok(!prompt.includes('文章主题不相关或未确认：禁止提及'));
+  stubFetch('只有普通评论。');
+  await assert.rejects(generateComment(article,options),/评论未带链接/);
+});
+
 test('自然关联判断使用网站真实介绍，普通文本评论也能获得网站用途依据',async()=>{
   const {summarizeArticle,generateComment}=await import('../extension/lib/openrouter.js');
   const requests=[];

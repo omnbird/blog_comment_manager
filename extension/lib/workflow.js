@@ -53,12 +53,12 @@ export function bodyLinkAvailable(manual = {}) {
   return manual.formKind !== 'profile' && (isCommentOnlyForm(manual) || manual.commentLinks?.found === true);
 }
 
-/** 只有评论框默认开启，人工关闭后重检仍保留；自然关联判断始终有效。 */
+/** 只有评论框默认开启，人工关闭后重检仍保留。 */
 export function bodyLinkRequested(manual = {}) {
   return bodyLinkAvailable(manual) && (manual.includeBodyLink === true
     || (isCommentOnlyForm(manual) && manual.includeBodyLink !== false));
 }
 
 export function bodyLinkEnabled(manual = {}) {
-  return bodyLinkRequested(manual) && manual.promotionAllowed !== false;
+  return bodyLinkRequested(manual) && (isCommentOnlyForm(manual) || manual.promotionAllowed !== false);
 }

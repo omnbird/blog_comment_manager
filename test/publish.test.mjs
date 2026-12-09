@@ -561,7 +561,7 @@ test('富文本候选使用规则已定位的可见编辑区，覆盖 AI 选中�
   } finally { globalThis.fetch = originalFetch; LIMITS.aiDelayMs = delay; }
 });
 
-test('只有评论框直接按原文和当前内页锚文本生成填表，跳过品牌检查与身份，关闭链接后重检仍保留',async()=>{
+test('只有评论框在关联判断为否时仍按原文和当前内页锚文本生成填表，关闭链接后重检仍保留',async()=>{
   const {idbPut}=await import('../extension/lib/idb.js');
   const {localDay}=await import('../extension/lib/daily-plan.js');
   const {LIMITS}=await import('../extension/lib/config.js');
@@ -578,7 +578,7 @@ test('只有评论框直接按原文和当前内页锚文本生成填表，跳�
     commentExamples:[{name:'普通用户',text:'样例不能作为原文'}],forms:[{kind:'blog_comment',visible:true,candidateId:0,commentSelector:'#message',html:'<form>只有评论框</form>'}]});
   a.summarize=async(_url,_title,text)=>{
     assert.equal(text,'文章的具体细节');
-    return {title:'原文标题',summary:'根据原文得到的具体摘要',language:'中文',promotionAllowed:true,promotionBridge:'真实关联'};
+    return {title:'原文标题',summary:'根据原文得到的具体摘要',language:'中文',promotionAllowed:false,promotionBridge:''};
   };
   let fills=0,comments=0,forms=0;
   a.frameCall=async(_tab,_frame,fn,arg)=>{
@@ -613,6 +613,7 @@ test('只有评论框直接按原文和当前内页锚文本生成填表，跳�
       assert.equal(result.ok,true,`${step}: ${result.error}`);
     }
     assert.equal(rt.manual.commentReview,undefined);assert.equal(rt.manual.identity,null);
+    assert.equal(rt.manual.promotionAllowed,false,'保留原关联判断，不能把强制带链接伪记成主题相关');
     assert.equal(rt.stage,'awaiting_review');assert.equal(fills,1);
     rt.manual.includeBodyLink=false;
     for(const step of ['checkForm','detectForm','genComment','fill'])

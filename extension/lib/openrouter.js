@@ -225,7 +225,8 @@ export function buildCommentWithLink(text, targetUrl, fallbackAnchor, forcedAnch
 }
 
 /** 评论生成：按调用方确认的评论外链证据选择正文链接或普通文本。 */
-export async function generateComment({ url, title, text }, { targetUrl, siteIntro = '', mainKeyword = '', articleLang = '', linkMethod = 'comment_body', anchorText = '', configuredAnchors = [], promotionAllowed = true, promotionBridge = '', signal } = {}) {
+export async function generateComment({ url, title, text }, { targetUrl, siteIntro = '', mainKeyword = '', articleLang = '', linkMethod = 'comment_body', anchorText = '', configuredAnchors = [], promotionAllowed = true, requireBodyLink = false, promotionBridge = '', signal } = {}) {
+  if (requireBodyLink) { promotionAllowed = true; linkMethod = 'comment_body'; }
   if (!promotionAllowed) linkMethod = 'plain_text';
   const system = [
     '你是一位真实的博客读者，要给一篇博客文章写一条自然、相关、有观点的评论。',
@@ -235,15 +236,19 @@ export async function generateComment({ url, title, text }, { targetUrl, siteInt
     '写作依据是下方 AI 生成的文章标题与摘要：评论要围绕摘要里的具体论点或细节展开，不要泛泛而谈。',
     '只回应原文章，不评价其他读者的评论、垃圾广告、评论区质量或博主的审核管理；网页样例仅供审核策略检查，不是写作素材。',
     '要求：2-4 句，口语化、具体地回应文章观点；像真人，不要奉承开头（不要用 "Great post!" 这类空洞话）；',
-    '先回应文章中的具体观点或细节，再自然展开。若允许推广，仅在后半用一句顺带提及网站真实用途，不硬转话题、不堆广告、不编造个人经历；没有自然过渡就只回应原文。',
+    requireBodyLink
+      ? '先回应文章中的具体观点或细节，再在后半用最多一句简短文字带出指定推广链接。用户要求必须保留链接并自行审核，主题关联较弱也不能省略；尽量过渡顺畅，不要声称两个主题有关，不编造网站功能或个人经历。网站用途依据不足时只简短提及该链接。'
+      : '先回应文章中的具体观点或细节，再自然展开。若允许推广，仅在后半用一句顺带提及网站真实用途，不硬转话题、不堆广告、不编造个人经历；没有自然过渡就只回应原文。',
     `目标网站：${targetUrl || '(未提供)'}。网站介绍：${siteIntro || '(未提供)'}。关键词：${mainKeyword || '(未提供)'}。这些是网站用途的依据，不得自行补造功能。`,
     promotionBridge ? `可参考的自然关联依据：${promotionBridge}` : '',
     '不要出现 markdown；不要暴露你是 AI。',
     `配置的锚文本候选：${JSON.stringify(configuredAnchors)}。整条评论最多提及其中一个词一次，纯文本和链接合计，不得重复或堆砌。`,
-    promotionAllowed ? `主题相关，可在语境自然时以纯文本提及 ${JSON.stringify(anchorText)}，不必强行提及。` : '文章主题不相关或未确认：禁止提及配置的锚文本、目标品牌或推广网站，只回应文章内容。',
+    requireBodyLink ? '本条必须以链接形式提及所选锚文本一次，由用户在提交前决定保留或删除；不要另加一次纯文本提及。'
+      : promotionAllowed ? `主题相关，可在语境自然时以纯文本提及 ${JSON.stringify(anchorText)}，不必强行提及。` : '文章主题不相关或未确认：禁止提及配置的锚文本、目标品牌或推广网站，只回应文章内容。',
     linkMethod === 'plain_text' ? '本条未启用正文链接。只输出普通评论文本，不要链接、网址、HTML、Markdown 链接或链接占位符。' : linkMethod === 'website_field' ? '已确认表单有独立网址栏，目标地址将填入网址栏。评论正文不要包含链接、HTML 或链接占位符，只回应文章内容。' : targetUrl ? [
       '评论中要用 {{LINK:锚文本}} 占位符标出提到我网站的链接位置（必须且仅一次）。',
-      '先回应文章，再按真实的自然关联顺带加入目标网站链接；不要编造产品功能或个人使用经历。',
+      requireBodyLink ? '先回应文章，再加入指定目标网站链接；即使关联较弱也必须保留占位符，不编造关联、产品功能或个人使用经历。'
+        : '先回应文章，再按真实的自然关联顺带加入目标网站链接；不要编造产品功能或个人使用经历。',
       anchorText ? `本次锚文本必须逐字使用：${anchorText}。不得翻译、改写或增加其他锚文本。` : '锚文本可以使用网站名、品牌名、域名、主关键词或自然的描述性文字，按本次评论的上下文自由选择，不套用固定短语；文字应准确描述目标网站，不误导读者。',
       `主关键词供参考，不要求出现在锚文本中：${mainKeyword || '(未提供)'}`,
       `我的网站：${targetUrl}${siteIntro ? `\n网站介绍：${siteIntro}` : ''}`,

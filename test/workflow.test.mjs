@@ -58,7 +58,7 @@ test('品牌选择后从身份继续，不重新扫描证据，缺原文时直�
   assert.deepEqual(resumePublishSteps({manualCommentOnly:true}),['prepareIdentity','fill']);
 });
 
-test('实际验证只有评论框时默认正文留链，可关闭，不把未知字段或资料页视为单评论框',async()=>{
+test('实际验证只有评论框时默认正文留链，不因关联判断关闭，仍可手动关闭且不放宽其他表单',async()=>{
   const {isCommentOnlyForm,bodyLinkAvailable,bodyLinkRequested,bodyLinkEnabled}=await import('../extension/lib/workflow.js');
   const manual={formValidated:true,formKind:'blog_comment',formFields:{author:false,email:false,website:false,other:false},commentLinks:{found:false}};
   assert.equal(isCommentOnlyForm(manual),true);
@@ -66,7 +66,8 @@ test('实际验证只有评论框时默认正文留链，可关闭，不把未�
   assert.equal(bodyLinkRequested(manual),true);
   assert.equal(bodyLinkEnabled(manual),true);
   assert.equal(bodyLinkEnabled({...manual,includeBodyLink:false}),false);
-  assert.equal(bodyLinkEnabled({...manual,promotionAllowed:false}),false);
+  assert.equal(bodyLinkEnabled({...manual,promotionAllowed:false}),true);
+  assert.equal(bodyLinkEnabled({...manual,promotionAllowed:false,includeBodyLink:false}),false);
   for(const changed of [{formValidated:false},{formFields:{}},{formKind:'profile'},
     ...['author','email','website','other'].map((field)=>({formFields:{...manual.formFields,[field]:true}}))]) {
     assert.equal(isCommentOnlyForm({...manual,...changed}),false);
